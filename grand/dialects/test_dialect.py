@@ -129,6 +129,85 @@ class TestNetworkXDialect(unittest.TestCase):
         self.assertEqual(dict(G1.nx.degree()), dict(G2.degree()))
         self.assertEqual(dict(G1.nx.degree([0, 2])), dict(G2.degree([0, 2])))
 
+    def test_weighted_degree_undirected(self):
+        G1 = Graph(backend=NetworkXBackend(directed=False))
+        G2 = nx.Graph()
+
+        for G in (G1.nx, G2):
+            G.add_edge(0, 1, weight=2.5)
+            G.add_edge(1, 2, weight=3)
+            G.add_edge(2, 3)
+            G.add_edge(3, 3, weight=4)
+
+        self.assertEqual(
+            G1.nx.degree(1, weight="weight"), G2.degree(1, weight="weight")
+        )
+        self.assertEqual(
+            dict(G1.nx.degree(weight="weight")), dict(G2.degree(weight="weight"))
+        )
+        self.assertEqual(
+            dict(G1.nx.degree([0, 2], weight="weight")),
+            dict(G2.degree([0, 2], weight="weight")),
+        )
+
+    def test_weighted_degree_directed(self):
+        G1 = Graph(backend=NetworkXBackend(directed=True))
+        G2 = nx.DiGraph()
+
+        for G in (G1.nx, G2):
+            G.add_edge(0, 1, weight=2)
+            G.add_edge(2, 1, weight=5)
+            G.add_edge(1, 2)
+            G.add_edge(1, 1, weight=7)
+
+        self.assertEqual(
+            G1.nx.in_degree(1, weight="weight"), G2.in_degree(1, weight="weight")
+        )
+        self.assertEqual(
+            G1.nx.out_degree(1, weight="weight"), G2.out_degree(1, weight="weight")
+        )
+        self.assertEqual(
+            G1.nx.degree(1, weight="weight"), G2.degree(1, weight="weight")
+        )
+        self.assertEqual(
+            dict(G1.nx.in_degree(weight="weight")), dict(G2.in_degree(weight="weight"))
+        )
+        self.assertEqual(
+            dict(G1.nx.out_degree([0, 1], weight="weight")),
+            dict(G2.out_degree([0, 1], weight="weight")),
+        )
+        self.assertEqual(
+            dict(G1.nx.degree(weight="weight")), dict(G2.degree(weight="weight"))
+        )
+
+    def test_weight_none_matches_unweighted(self):
+        G1 = Graph(backend=NetworkXBackend(directed=True))
+        G1.nx.add_edge(0, 1, weight=9)
+        G1.nx.add_edge(0, 2, weight=9)
+
+        self.assertEqual(G1.nx.degree(0, weight=None), G1.nx.degree(0))
+        self.assertEqual(dict(G1.nx.degree(weight=None)), dict(G1.nx.degree()))
+        self.assertEqual(G1.nx.in_degree(1, weight=None), G1.nx.in_degree(1))
+        self.assertEqual(G1.nx.out_degree(0, weight=None), G1.nx.out_degree(0))
+
+    def test_nbunch_list_with_cached_backend(self):
+        from ..backends import InMemoryCachedBackend
+
+        G1 = Graph(backend=InMemoryCachedBackend(NetworkXBackend(directed=True)))
+        G2 = nx.DiGraph()
+
+        for G in (G1.nx, G2):
+            G.add_edge(0, 1, weight=2)
+            G.add_edge(0, 2, weight=3)
+
+        self.assertEqual(dict(G1.nx.degree([0, 2])), dict(G2.degree([0, 2])))
+        self.assertEqual(dict(G1.nx.in_degree([0, 2])), dict(G2.in_degree([0, 2])))
+        self.assertEqual(dict(G1.nx.out_degree([0, 2])), dict(G2.out_degree([0, 2])))
+        self.assertEqual(
+            dict(G1.nx.degree([0, 2], weight="weight")),
+            dict(G2.degree([0, 2], weight="weight")),
+        )
+
     def test_nx_export(self):
         gg = Graph()
         f = io.BytesIO()

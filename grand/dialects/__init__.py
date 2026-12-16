@@ -168,23 +168,113 @@ class NetworkXDialect(nx.Graph):
     def graph(self):
         return {}
 
-    def in_degree(self, nbunch=None):
-        return self.parent.backend.in_degrees(nbunch)
+    @staticmethod
+    def _is_single_node(nbunch) -> bool:
+        return nbunch is not None and (
+            isinstance(nbunch, str) or not hasattr(nbunch, "__iter__")
+        )
 
-    def out_degree(self, nbunch=None):
-        return self.parent.backend.out_degrees(nbunch)
+    def _nbunch_nodes(self, nbunch) -> tuple:
+        """Normalize ``nbunch`` to a tuple of nodes.
 
-    def degree(self, nbunch=None):
+        Tuples (unlike lists) are hashable, so they can key the cached
+        backend's LRU cache; a list nbunch raised ``TypeError: unhashable
+        type: 'list'`` through InMemoryCachedBackend.
+        """
         if nbunch is None:
-            nodes = list(self.parent.backend.all_nodes_as_iterable())
-        elif hasattr(nbunch, "__iter__") and not isinstance(nbunch, str):
-            nodes = list(nbunch)
+            return tuple(self.parent.backend.all_nodes_as_iterable())
+        return tuple(nbunch)
+
+    def _edge_weight(self, u: Hashable, v: Hashable, weight: str):
+        """The ``weight`` attribute of edge (u, v), defaulting to 1.
+
+        Matches NetworkX: an edge without the attribute counts as 1.
+        """
+        backend = self.parent.backend
+        metadata = None
+        for source, target in ((u, v), (v, u)):
+            if backend.has_edge(source, target):
+                try:
+                    metadata = backend.get_edge_by_id(source, target)
+                except KeyError:
+                    metadata = None
+                break
+        if isinstance(metadata, dict):
+            return metadata.get(weight, 1)
+        return 1
+
+    def _weighted_degree(self, node: Hashable, weight: str, direction: str):
+        backend = self.parent.backend
+        if direction == "in":
+            neighbors = backend.get_node_predecessors(node)
+            edges = [(neighbor, node) for neighbor in neighbors]
+        elif direction == "out":
+            neighbors = backend.get_node_successors(node)
+            edges = [(node, neighbor) for neighbor in neighbors]
         else:
+            neighbors = backend.get_node_neighbors(node)
+            edges = [(node, neighbor) for neighbor in neighbors]
+        total = 0
+        for u, v in edges:
+            w = self._edge_weight(u, v, weight)
+            # NetworkX counts an undirected self-loop twice in degree().
+            total += 2 * w if direction == "all" and u == v else w
+        return total
+
+    def in_degree(self, nbunch=None, weight=None):
+        if weight is None:
+            if self._is_single_node(nbunch):
+                return self.parent.backend.in_degree(nbunch)
+            return self.parent.backend.in_degrees(self._nbunch_nodes(nbunch))
+        # NetworkX defines in_degree == degree for undirected graphs.
+        direction = "in" if self.parent.backend.is_directed() else "all"
+        if self._is_single_node(nbunch):
+            return self._weighted_degree(nbunch, weight, direction)
+        return {
+            node: self._weighted_degree(node, weight, direction)
+            for node in self._nbunch_nodes(nbunch)
+        }
+
+    def out_degree(self, nbunch=None, weight=None):
+        if weight is None:
+            if self._is_single_node(nbunch):
+                return self.parent.backend.out_degree(nbunch)
+            return self.parent.backend.out_degrees(self._nbunch_nodes(nbunch))
+        direction = "out" if self.parent.backend.is_directed() else "all"
+        if self._is_single_node(nbunch):
+            return self._weighted_degree(nbunch, weight, direction)
+        return {
+            node: self._weighted_degree(node, weight, direction)
+            for node in self._nbunch_nodes(nbunch)
+        }
+
+    def degree(self, nbunch=None, weight=None):
+        if weight is not None:
+            if self._is_single_node(nbunch):
+                if self.parent.backend.is_directed():
+                    return self._weighted_degree(
+                        nbunch, weight, "in"
+                    ) + self._weighted_degree(nbunch, weight, "out")
+                return self._weighted_degree(nbunch, weight, "all")
+            nodes = self._nbunch_nodes(nbunch)
+            if self.parent.backend.is_directed():
+                return {
+                    node: self._weighted_degree(node, weight, "in")
+                    + self._weighted_degree(node, weight, "out")
+                    for node in nodes
+                }
+            return {node: self._weighted_degree(node, weight, "all") for node in nodes}
+
+        if nbunch is None:
+            nodes = tuple(self.parent.backend.all_nodes_as_iterable())
+        elif self._is_single_node(nbunch):
             if self.parent.backend.is_directed():
                 in_deg = self.parent.backend.in_degree(nbunch)
                 out_deg = self.parent.backend.out_degree(nbunch)
                 return in_deg + out_deg
             return self.parent.backend.degree(nbunch)
+        else:
+            nodes = tuple(nbunch)
 
         if not nodes:
             return {}
