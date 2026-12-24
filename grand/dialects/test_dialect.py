@@ -233,6 +233,24 @@ class TestNetworkitDialect(unittest.TestCase):
         assert G.networkit.numberOfEdges() == 1
         assert G.networkit.numberOfNodes() == 2
 
+    def test_has_edge_missing(self):
+        G = Graph()
+        u = G.networkit.addNode()
+        v = G.networkit.addNode()
+        w = G.networkit.addNode()
+        G.networkit.addEdge(u, v)
+        assert G.networkit.hasEdge(u, v)
+        assert not G.networkit.hasEdge(u, w)
+        assert not G.networkit.hasEdge(w, w)
+
+    def test_has_edge_directed(self):
+        G = Graph(backend=NetworkXBackend(directed=True))
+        u = G.networkit.addNode()
+        v = G.networkit.addNode()
+        G.networkit.addEdge(u, v)
+        assert G.networkit.hasEdge(u, v)
+        assert not G.networkit.hasEdge(v, u)
+
     def test_nodes(self):
         G = Graph()
         G.networkit.addNode()
