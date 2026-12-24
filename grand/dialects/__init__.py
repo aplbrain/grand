@@ -393,7 +393,7 @@ class NetworkitDialect:
         return self.parent.backend.all_edges_as_iterable()
 
     def hasEdge(self, u, v) -> bool:
-        return self.parent.backend.get_edge_by_id(u, v) is not None
+        return self.parent.backend.has_edge(u, v)
 
     def addNodes(self, numberOfNewNodes: int) -> int:
         for _ in range(numberOfNewNodes):
