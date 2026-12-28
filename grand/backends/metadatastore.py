@@ -27,7 +27,8 @@ class DictMetadataStore(MetadataStore):
         if node_name in self.ndata:
             self.ndata[node_name].update(metadata)
         else:
-            self.ndata[node_name] = metadata
+            # Own the record even if the caller passed a write-through view.
+            self.ndata[node_name] = dict(metadata)
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict) -> Hashable:
         if metadata is None:
@@ -36,7 +37,7 @@ class DictMetadataStore(MetadataStore):
         if (u, v) in self.edata:
             self.edata[(u, v)].update(metadata)
         else:
-            self.edata[(u, v)] = metadata
+            self.edata[(u, v)] = dict(metadata)
 
     def get_node(self, node_name: Hashable) -> dict:
         return self.ndata[node_name]

@@ -8,6 +8,12 @@ from .backend import Backend
 
 
 class NetworkXBackend(Backend):
+    _live_attributes = True
+
+    @property
+    def _graph_attributes(self):
+        return self._nx_graph.graph
+
     def __init__(self, directed: bool = False):
         """
         Create a new Backend instance.

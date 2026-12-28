@@ -295,6 +295,50 @@ class DataFrameBackend(Backend):
                 record.pop(self._edge_df_target_column)
             yield record
 
+    def _update_attributes(self, ids, changes):
+        if len(ids) == 1:
+            node = ids[0]
+            if not self.has_node(node):
+                raise KeyError(node)
+            frame = self._node_df
+            id_column = self._node_df_id_column if frame is None else frame.index.name
+            if id_column is not None and id_column in changes and (
+                frame is None or id_column not in frame
+            ):
+                raise ValueError("Cannot edit the DataFrame node ID as an attribute")
+            if frame is None or node not in frame.index:
+                # An edge endpoint can exist without a node metadata row.
+                # Include empty cells to avoid casting other rows' IDs or
+                # large integer attributes to floats during concatenation.
+                fields = {} if frame is None else dict.fromkeys(frame.columns)
+                row = self._node_row_dataframe(node, {**fields, **changes})
+                self._node_df = pd.concat([frame, row.astype(object)], sort=False)
+                return
+            pos = frame.index.get_loc(node)
+        else:
+            u, v = ids
+            frame = self._edge_df
+            source, target = self._edge_df_source_column, self._edge_df_target_column
+            if source in changes or target in changes:
+                raise ValueError("Cannot edit DataFrame endpoint columns as attributes")
+            mask = (frame[source] == u) & (frame[target] == v)
+            if not self._directed:
+                mask |= (frame[source] == v) & (frame[target] == u)
+            matches = mask.to_numpy(dtype=bool, na_value=False).nonzero()[0]
+            if len(matches) == 0:
+                raise KeyError(ids)
+            if len(matches) > 1:
+                raise ValueError(f"Multiple edge rows for {ids!r}")
+            pos = matches[0]
+
+        # Scalar assignment also handles lists and duplicate row labels.
+        for key, value in changes.items():
+            if key not in frame:
+                frame[key] = None
+            elif frame[key].dtype != object:
+                frame[key] = frame[key].astype(object)
+            frame.iat[pos, frame.columns.get_loc(key)] = value
+
     def get_node_by_id(self, node_name: Hashable):
         """
         Return the data associated with a node.
