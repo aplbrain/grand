@@ -52,6 +52,17 @@ class IGraphBackend(Backend):
         """
         raise NotImplementedError()
 
+    def _update_attributes(self, ids, changes):
+        if not all(isinstance(key, str) for key in changes):
+            raise TypeError("igraph attribute names must be strings")
+        if len(ids) == 1:
+            if "name" in changes:
+                raise ValueError("igraph reserves 'name' for the node ID")
+            item = self._ig.vs[self._node_ids_by_name[ids[0]]]
+        else:
+            item = self._ig.es[self._edge_ids_by_key[self._edge_key(*ids)]]
+        item.update_attributes(changes)
+
     def is_directed(self) -> bool:
         """
         Return True if the backend graph is directed.

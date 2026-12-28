@@ -78,6 +78,15 @@ class NetworkitBackend(Backend):
         """
         raise NotImplementedError()
 
+    @property
+    def _live_attributes(self):
+        store = type(self._meta)
+        return (
+            isinstance(self._meta, DictMetadataStore)
+            and store.get_node is DictMetadataStore.get_node
+            and store.get_edge is DictMetadataStore.get_edge
+        )
+
     def is_directed(self) -> bool:
         """
         Return True if the backend graph is directed.

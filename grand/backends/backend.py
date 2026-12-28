@@ -23,6 +23,22 @@ class Backend(abc.ABC):
     # Whether node IDs are stored as str(node), whatever type they are given as.
     _stores_ids_as_text = False
 
+    # Only backends whose metadata dictionaries already write through opt in.
+    _live_attributes = False
+
+    def _update_attributes(self, ids, changes):
+        """Merge changes into an existing node (u,) or edge (u, v)."""
+        if not self._live_attributes:
+            raise NotImplementedError(
+                f"{type(self).__name__} does not support NetworkX attribute updates"
+            )
+        # A cache returns a copy even when its backend has live dictionaries.
+        if len(ids) == 1:
+            data = self.get_node_by_id(ids[0])
+        else:
+            data = self.get_node_neighbors(ids[0], include_metadata=True)[ids[1]]
+        data.update(changes)
+
     def __init__(self, directed: bool = False):
         """
         Create a new Backend instance.
@@ -516,11 +532,25 @@ class InMemoryCachedBackend(CachedBackend):
         cached = self._cache_factory()(snapshot)
 
         def wrapped(*args, **kwargs):
+            # A transaction may roll back. Keep uncommitted values out of the cache.
+            if not getattr(self.backend, "_cache_reads", True):
+                return snapshot(*args, **kwargs)
             return deepcopy(cached(*args, **kwargs))
 
         wrapped.cache_clear = cached.cache_clear
         wrapped.cache_info = cached.cache_info
         return wrapped
+
+    @property
+    def _graph_attributes(self):
+        return getattr(self.backend, "_graph_attributes", None)
+
+    def _update_attributes(self, ids, changes):
+        try:
+            self.backend._update_attributes(ids, changes)
+        finally:
+            if self._dirty_cache_on_write:
+                self.clear_cache()
 
     def clear_cache(self):
         """

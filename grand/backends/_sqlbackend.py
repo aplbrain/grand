@@ -236,6 +236,10 @@ class SQLBackend(Backend):
             finally:
                 self._transaction_depth -= 1
 
+    @property
+    def _cache_reads(self):
+        return self._transaction_depth == 0
+
     def _ensure_open(self):
         if self._closed:
             raise RuntimeError("SQLBackend is closed")
@@ -586,7 +590,10 @@ class SQLBackend(Backend):
                     updates.append(
                         {
                             id_param: stored[pk],
-                            "_metadata": {**stored["_metadata"], **row["_metadata"]},
+                            "_metadata": {
+                                **self._attributes(stored["_metadata"]),
+                                **row["_metadata"],
+                            },
                         }
                     )
             if inserts:
@@ -659,6 +666,38 @@ class SQLBackend(Backend):
         sql = self._edge_table.select().with_only_columns(*columns)
         return self._connection.execute(sql).fetchall()
 
+    @staticmethod
+    def _attributes(data):
+        # Existing rows can have null metadata, including from add_node(u, None).
+        return {} if data is None else data
+
+    def _update_attributes(self, ids, changes):
+        if not all(isinstance(key, str) for key in changes):
+            raise TypeError("SQL attribute names must be strings")
+        with self._mutation():
+            if len(ids) == 1:
+                table = self._node_table
+                key = str(ids[0])
+                data = self.get_node_by_id(key)
+            else:
+                # Stringifying a binary neighbor can target a different edge.
+                if not all(isinstance(node, str) for node in ids):
+                    raise ValueError(
+                        "Reconcile non-text endpoints before editing SQL edge "
+                        "attributes. See docs/SQL-upgrades.md."
+                    )
+                # Keep the original key and reject ambiguous legacy edges.
+                table = self._edge_table
+                pair = self._edge_pair(*ids)
+                row = self._existing_edges({pair})[pair]
+                key, data = row[self._primary_key], self._attributes(row["_metadata"])
+            result = self._connection.execute(
+                table.update().where(table.c[self._primary_key] == key),
+                parameters={"_metadata": {**data, **changes}},
+            )
+            if result.rowcount == 0:
+                raise KeyError(ids)
+
     def get_node_by_id(self, node_name: Hashable):
         """
         Return the data associated with a node.
@@ -678,7 +717,7 @@ class SQLBackend(Backend):
         ).fetchone()
 
         if res:
-            return res._metadata
+            return self._attributes(res._metadata)
 
         raise KeyError(f"Node {node_name} not found")
 
@@ -698,7 +737,7 @@ class SQLBackend(Backend):
         with self._lock:
             result = self._existing_edges({pair}).get(pair)
         if result:
-            return result["_metadata"]
+            return self._attributes(result["_metadata"])
         raise KeyError(f"Edge {u}-{v} not found.")
 
     def get_node_neighbors(
@@ -741,7 +780,7 @@ class SQLBackend(Backend):
                     r[self._edge_source_key]
                     if r[self._edge_source_key] != str(u)
                     else r[self._edge_target_key],
-                    r["_metadata"],
+                    self._attributes(r["_metadata"]),
                 )
                 for r in res
             )
@@ -796,7 +835,7 @@ class SQLBackend(Backend):
                     r[self._edge_source_key]
                     if r[self._edge_source_key] != str(u)
                     else r[self._edge_target_key],
-                    r["_metadata"],
+                    self._attributes(r["_metadata"]),
                 )
                 for r in res
             )

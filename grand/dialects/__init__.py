@@ -9,9 +9,41 @@ import networkx as nx
 from networkx.classes.reportviews import EdgeView, OutEdgeView
 from networkx.classes.coreviews import AdjacencyView, AtlasView
 
+from ._attributes import AttributeDict
 from ..backends._node_id import TextKeyDict
 from ._degree import GrandDegreeView
 from ._id_warning import warn_on_integer_id
+
+
+class _NeighborView(AtlasView):
+    """Wrap individual edge records only when their attributes are requested."""
+
+    def __init__(self, neighbors, backend, node, incoming):
+        super().__init__(neighbors)
+        self._backend = backend
+        # SQL and DynamoDB use the text form of the query node, but the
+        # returned neighbor key can itself be a legacy non-text value.
+        self._node = str(node) if isinstance(neighbors, TextKeyDict) else node
+        self._incoming = incoming
+
+    def __contains__(self, key):
+        return key in self._atlas
+
+    def __getitem__(self, key):
+        data = self._atlas[key]
+        if not isinstance(data, AttributeDict):
+            # TextKeyDict can also find an integer ID by its stored string.
+            if not dict.__contains__(self._atlas, key):
+                key = str(key)
+            edge = (key, self._node) if self._incoming else (self._node, key)
+            data = self._atlas[key] = AttributeDict(data, self._backend, edge)
+        return data
+
+    def copy(self):
+        return type(self._atlas)((n, dict(d)) for n, d in self._atlas.items())
+
+    def __reduce__(self):
+        return type(self._atlas), (self.copy(),)
 
 
 class _GrandAdjacencyView(AdjacencyView):
@@ -35,8 +67,13 @@ class _GrandAdjacencyView(AdjacencyView):
         if isinstance(neighbors, TextKeyDict):
             if not self._parent._warned_on_integer_id:
                 neighbors._on_inexact_lookup = partial(warn_on_integer_id, self._parent)
+        else:
+            neighbors = dict(neighbors.items())
+        if getattr(self._parent.backend, "_live_attributes", False):
             return neighbors
-        return dict(neighbors.items())
+        return _NeighborView(
+            neighbors, self._parent.backend, name, self._pred_or_succ == "pred"
+        )
 
     def __len__(self):
         return self._parent.backend.get_node_count()
@@ -60,7 +97,13 @@ class _GrandNodeAtlasView(AtlasView):
 
     def __getitem__(self, key):
         warn_on_integer_id(self.parent, key)
-        return self.parent.backend.get_node_by_id(key)
+        backend = self.parent.backend
+        data = backend.get_node_by_id(key)
+        if data is None:
+            raise KeyError(key)
+        if getattr(backend, "_live_attributes", False):
+            return data
+        return AttributeDict(data, backend, (key,))
 
     def __len__(self):
         return self.parent.backend.get_node_count()
@@ -207,7 +250,10 @@ class NetworkXDialect(nx.Graph):
 
     @property
     def graph(self):
-        return {}
+        attributes = getattr(self.parent.backend, "_graph_attributes", None)
+        if attributes is not None:
+            return attributes
+        return self.parent.__dict__.setdefault("_nx_graph_attributes", {})
 
     @cached_property
     def degree(self):

@@ -10,6 +10,40 @@ If you (as the end-user of this library) want to know whether a node is already 
 
 Alternatively, you can call the `add_node` operation with the `upsert` flag set to False.
 
+## Editing attributes through NetworkX
+
+Use item assignment or `update` to change attributes on existing nodes and
+edges. NetworkX's `set_node_attributes` and `set_edge_attributes` use the
+same path and ignore missing nodes and edges.
+
+```python
+G.nx.nodes["A"]["color"] = "blue"
+G.nx["A"]["B"].update(weight=25)
+```
+
+These edits work with NetworkX, SQL, DataFrame, igraph and NetworKit,
+including through `InMemoryCachedBackend`. NetworKit requires a store with
+the original `DictMetadataStore` node and edge getters. The normal cache
+invalidation setting applies. [Reconcile non-text SQL edge
+endpoints](SQL-upgrades.md) before editing their attributes. DynamoDB,
+Gremlin and backends without attribute update support raise
+`NotImplementedError` on writes.
+
+With DataFrame and igraph, set a weight on every edge before running a
+weighted algorithm. Adding a weight column can leave other edges with
+null values that NetworkX treats differently from an absent weight.
+
+When a backend returns copies, the attribute dictionary is a snapshot.
+Top-level edits write just the supplied fields. Fetch the dictionary again
+to see changes made elsewhere. To change a nested value, assign the updated
+value back to the top-level key. Deleting attributes from snapshots is
+unsupported. Use `data.copy()` for a detached, shallow copy.
+
+`G.nx.graph` holds graph attributes. With the NetworkX backend this is the
+underlying graph's dictionary, even through a cache. Other backends keep
+these attributes on this Grand graph only. Reopening a database starts
+with a new graph dictionary.
+
 ## Node IDs in SQL and DynamoDB
 
 `SQLBackend` and `DynamoDBBackend` store node IDs as text, using `str(node)`. This means `1` and `"1"` name the same node, while `2` and `2.0` name different nodes. You can use integers or their string equivalents for node and edge lookups. Node lists, edge lists and neighbors return IDs as text in new tables. [Older SQL tables](SQL-upgrades.md) can still return integers or bytes.
