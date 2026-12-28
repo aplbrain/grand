@@ -12,6 +12,24 @@ from ._edge_identity import edge_identity
 _DEFAULT_DYNAMODB_URL = "http://localhost:4566"
 _EDGE_SOURCE_INDEX = "grand_Source"
 _EDGE_TARGET_INDEX = "grand_Target"
+# BatchGetItem allows 100 keys. Each row can have two nodes and two edge IDs.
+_INGEST_BATCH_SIZE = 25
+
+
+def _set_attributes(attributes: dict) -> dict:
+    """Alias every field so reserved words and dots are literal attribute names."""
+    assignments = []
+    names = {}
+    values = {}
+    for i, (name, value) in enumerate(attributes.items()):
+        assignments.append(f"#k{i} = :v{i}")
+        names[f"#k{i}"] = name
+        values[f":v{i}"] = value
+    return {
+        "UpdateExpression": "SET " + ", ".join(assignments),
+        "ExpressionAttributeNames": names,
+        "ExpressionAttributeValues": values,
+    }
 
 
 def _dynamo_table_exists(table_name: str, client: boto3.client):
@@ -166,24 +184,27 @@ class DynamoDBBackend(Backend):
             self._node_table.delete()
             self._edge_table.delete()
 
-    def add_node(self, node_name: Hashable, metadata: dict) -> Hashable:
-        """
-        Add a new node to the graph.
+    def _new_node(self, node_name: Hashable) -> dict:
+        return {
+            "Item": {self._primary_key: str(node_name)},
+            "ConditionExpression": "attribute_not_exists(#pk)",
+            "ExpressionAttributeNames": {"#pk": self._primary_key},
+        }
 
-        Insert a new document into the nodes table.
+    def add_node(self, node_name: Hashable, metadata: dict):
+        """Create a node or update just the supplied attributes."""
+        if self._primary_key in metadata:
+            raise KeyError(f"'{self._primary_key}' is reserved for the node ID")
+        if metadata:
+            return self._node_table.update_item(
+                Key={self._primary_key: str(node_name)}, **_set_attributes(metadata)
+            )
 
-        Arguments:
-            node_name (Hashable): The ID of the node
-            metadata (dict: None): An optional dictionary of metadata
-
-        Returns:
-            Hashable: The ID of this node, as inserted
-
-        """
-        metadata[self._primary_key] = str(node_name)
-        response = self._node_table.put_item(Item=metadata)
-
-        return response
+        try:
+            return self._node_table.put_item(**self._new_node(node_name))
+        except self._client.exceptions.ConditionalCheckFailedException:
+            # The node is already present and there is nothing to update.
+            pass
 
     def _scan_table(self, table, scan_kwargs: dict = None):
         done = False
@@ -271,6 +292,17 @@ class DynamoDBBackend(Backend):
                 return item
         return None
 
+    def _edge_update(self, u, v, metadata, edge_id):
+        for key in (self._primary_key, self._edge_source_key, self._edge_target_key):
+            if key in metadata:
+                raise KeyError(f"'{key}' is reserved for the edge ID or endpoints")
+        attributes = {
+            self._edge_source_key: str(u),
+            self._edge_target_key: str(v),
+            **metadata,
+        }
+        return {"Key": {self._primary_key: edge_id}, **_set_attributes(attributes)}
+
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
         Add a new edge to the graph between two nodes.
@@ -287,35 +319,16 @@ class DynamoDBBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
-        if self._edge_source_key in metadata:
-            raise KeyError(
-                f"'{self._edge_source_key}' should not be in metadata. I need that for PK!"
-            )
-        if self._edge_target_key in metadata:
-            raise KeyError(
-                f"'{self._edge_target_key}' should not be in metadata. I need that for PK!"
-            )
         existing = self._edge_item(u, v)
-        item = {
-            **({} if existing is None else existing),
-            **metadata,
-            self._primary_key: (
-                edge_identity(u, v)
-                if existing is None
-                else existing[self._primary_key]
-            ),
-            self._edge_source_key: str(u),
-            self._edge_target_key: str(v),
-        }
+        edge_id = existing[self._primary_key] if existing else edge_identity(u, v)
+        update = self._edge_update(u, v, metadata, edge_id)
 
         if not self.has_node(u):
-            self._node_table.put_item(Item={self._primary_key: str(u)})
+            self.add_node(u, {})
         if not self.has_node(v):
-            self._node_table.put_item(Item={self._primary_key: str(v)})
+            self.add_node(v, {})
 
-        response = self._edge_table.put_item(Item=item)
-
-        return response
+        return self._edge_table.update_item(**update)
 
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Collection:
         """
@@ -558,54 +571,104 @@ class DynamoDBBackend(Backend):
 
     # Ingesting
 
+    def _batch_get_items(self, requests):
+        """A partial response must not be mistaken for missing nodes or edges."""
+        for attempt in range(6):
+            if attempt:
+                time.sleep(0.05 * 2 ** (attempt - 1))
+            result = self._resource.batch_get_item(RequestItems=requests)
+            yield result["Responses"]
+            requests = result.get("UnprocessedKeys")
+            if not requests:
+                return
+        raise RuntimeError("DynamoDB did not return all requested graph keys")
+
+    def _batch_keys(self, nodes, edges):
+        """Find missing nodes and resolve legacy edge IDs without reading metadata."""
+        pk = self._primary_key
+        source, target = self._edge_source_key, self._edge_target_key
+        ids = {pair: edge_identity(*pair) for pair in edges}
+        legacy = {(u, v): f"__{u}__{v}" for u, v in edges}
+        # A legacy key longer than DynamoDB's partition key limit cannot exist.
+        keys = set(ids.values())
+        keys.update(key for key in legacy.values() if len(key.encode()) <= 2048)
+        requests = {
+            self._edge_table_name: {
+                "Keys": [{pk: key} for key in keys],
+                "ConsistentRead": True,
+                "ProjectionExpression": "#id, #src, #dst",
+                "ExpressionAttributeNames": {"#id": pk, "#src": source, "#dst": target},
+            }
+        }
+        if nodes:
+            requests[self._node_table_name] = {
+                "Keys": [{pk: node} for node in nodes],
+                "ConsistentRead": True,
+                "ProjectionExpression": "#id",
+                "ExpressionAttributeNames": {"#id": pk},
+            }
+
+        missing = set(nodes)
+        stored = {}
+        for items in self._batch_get_items(requests):
+            for item in items.get(self._node_table_name, []):
+                missing.discard(item[pk])
+            for item in items.get(self._edge_table_name, []):
+                stored[item[pk]] = (str(item[source]), str(item[target]))
+
+        for pair, key in legacy.items():
+            # A__B -> C and A -> B__C have the same legacy ID.
+            if ids[pair] not in stored and stored.get(key) == pair:
+                ids[pair] = key
+        return missing, ids
+
     def ingest_from_edgelist_dataframe(
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
     ) -> dict:
-        """
-        Ingest an edgelist from a Pandas DataFrame.
+        """Merge supplied edge attributes, preserving existing node metadata.
 
+        Each batch commits with its endpoints. Earlier batches remain committed
+        if a later one fails. For repeated edges the last row wins, and
+        `edge_count` includes all input rows.
         """
-        # Ingest edges first:
-
-        edge_column_names = [
-            c for c in edgelist.columns if c not in [source_column, target_column]
+        tic = time.time()
+        nodes = set()
+        fields = [
+            c for c in edgelist.columns if c not in (source_column, target_column)
         ]
-        sources = edgelist[source_column].tolist()
-        targets = edgelist[target_column].tolist()
-        edge_metadata = (
-            edgelist[edge_column_names].to_dict("records")
-            if edge_column_names
-            else [{} for _ in range(len(edgelist))]
-        )
+        for start in range(0, len(edgelist), _INGEST_BATCH_SIZE):
+            batch = edgelist.iloc[start : start + _INGEST_BATCH_SIZE]
+            # DynamoDB permits only one operation per item in a transaction.
+            # For repeated edges the last row supplies the new values.
+            edges = {
+                (str(row[source_column]), str(row[target_column])): {
+                    key: row[key] for key in fields
+                }
+                for row in batch.to_dict("records")
+            }
 
-        tic = time.time()
-        with self._edge_table.batch_writer() as batch_writer:
-            for source, target, metadata in zip(sources, targets, edge_metadata):
-                batch_writer.put_item(
-                    Item={
-                        self._primary_key: edge_identity(source, target),
-                        self._edge_source_key: str(source),
-                        self._edge_target_key: str(target),
-                        **metadata,
+            endpoints = {node for pair in edges for node in pair}
+            missing, ids = self._batch_keys(endpoints - nodes, edges)
+            # Guard against a concurrent node creation between the read and write.
+            writes = [
+                {"Put": {"TableName": self._node_table_name, **self._new_node(node)}}
+                for node in missing
+            ]
+            writes.extend(
+                {
+                    "Update": {
+                        "TableName": self._edge_table_name,
+                        **self._edge_update(u, v, attributes, ids[u, v]),
                     }
-                )
-        edge_toc = time.time() - tic
-
-        tic = time.time()
-        # Construct a unique set of nodes:
-        nodes = pd.unique(
-            pd.concat(
-                [edgelist[source_column], edgelist[target_column]],
-                ignore_index=True,
+                }
+                for (u, v), attributes in edges.items()
             )
-        )
-        with self._node_table.batch_writer() as batch_writer:
-            for node in nodes:
-                batch_writer.put_item(Item={self._primary_key: str(node)})
+            self._resource.meta.client.transact_write_items(TransactItems=writes)
+            nodes.update(endpoints)
 
         return {
             "node_count": len(nodes),
-            "node_duration": time.time() - tic,
+            "node_duration": 0,  # Included in the edge transactions.
             "edge_count": len(edgelist),
-            "edge_duration": edge_toc,
+            "edge_duration": time.time() - tic,
         }
