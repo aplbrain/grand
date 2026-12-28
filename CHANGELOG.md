@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+-   `DataFrameBackend.get_edge_by_id(u, v)` now raises `KeyError` for a missing
+    edge. Use `has_edge(u, v)` for a boolean check. NetworKit now returns
+    `False` from that check when either node is missing.
+-   On undirected NetworkX graphs, predecessors now return the same neighbors
+    and edge attributes as a regular neighbor lookup.
 -   Listing all edges through NetworkX on SQL now reads the graph in bulk.
     The first result waits for the full read, which uses more memory. Pass
     nodes to `G.nx.edges(nodes)` to read only their adjacency.

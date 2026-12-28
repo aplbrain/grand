@@ -332,8 +332,12 @@ class NetworkitBackend(Backend):
             for u, v in self._nk_graph.iterEdges()
         ]
 
-    def has_edge(self, u, v):
-        return self._nk_graph.hasEdge(self._names.get_id(u), self._names.get_id(v))
+    def has_edge(self, u, v) -> bool:
+        try:
+            x, y = self._names.get_id(u), self._names.get_id(v)
+        except KeyError:
+            return False
+        return self._nk_graph.hasEdge(x, y)
 
     def get_edge_by_id(self, u: Hashable, v: Hashable):
         """

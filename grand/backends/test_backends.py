@@ -45,12 +45,6 @@ except ImportError:
 
 from .. import Graph
 
-
-def xfail_backend(backend, backend_type, reason):
-    if backend is backend_type:
-        pytest.xfail(reason)
-
-
 backend_test_params = [
     pytest.param(
         (NetworkXBackend, {}),
@@ -215,20 +209,24 @@ class TestBackend:
         assert G.nx.get_edge_data("A", "B")["z"] == 3
         assert len(G.nx.nodes()) == 2
 
-    def test_missing_edge_raises(self, backend):
+    @pytest.mark.parametrize("directed", [False, True])
+    def test_missing_edge_raises(self, backend, directed):
         backend, kwargs = backend
-        xfail_backend(backend, DataFrameBackend, "APL #76: missing edges do not raise")
-        if _CAN_IMPORT_NETWORKIT:
-            xfail_backend(
-                backend,
-                NetworkitBackend,
-                "Networkit has_edge raises when endpoints are missing",
-            )
-        b = backend(**kwargs)
+        b = backend(directed=directed, **kwargs)
 
-        assert not b.has_edge("missing", "edge")
-        with pytest.raises((KeyError, IndexError)):
-            b.get_edge_by_id("missing", "edge")
+        def assert_missing(u, v):
+            assert not b.has_edge(u, v)
+            with pytest.raises((KeyError, IndexError)):
+                b.get_edge_by_id(u, v)
+
+        assert_missing("missing", "edge")
+        b.add_edge("A", "B", {})
+        b.add_node("C", {})
+        assert_missing("A", "missing")
+        assert_missing("missing", "B")
+        assert_missing("A", "C")
+        assert b.has_edge("A", "B")
+        assert b.has_edge("B", "A") == (not directed)
 
     def test_can_get_node(self, backend):
         backend, kwargs = backend
@@ -333,16 +331,13 @@ class TestBackend:
 
     def test_undirected_predecessors_match_neighbors(self, backend):
         backend, kwargs = backend
-        xfail_backend(
-            backend,
-            NetworkXBackend,
-            "NetworkX undirected predecessor support is not implemented",
-        )
         b = backend(directed=False, **kwargs)
         b.add_edge("A", "B", {"weight": 1})
 
         assert set(b.get_node_predecessors("A")) == {"B"}
         assert set(b.get_node_predecessors("B")) == {"A"}
+        assert b.get_node_predecessors("A", include_metadata=True)["B"]["weight"] == 1
+        assert b.get_node_predecessors("B", include_metadata=True)["A"]["weight"] == 1
         assert set(b.get_node_neighbors("A")) == {"B"}
 
     def test_subgraph_isomorphism_undirected(self, backend):
