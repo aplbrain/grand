@@ -62,6 +62,25 @@ def test_has_node_propagates_table_errors(backend):
         backend.has_node("node")
 
 
+def test_get_node_by_id_uses_the_stored_text_id(backend):
+    backend._node_table.get_item.return_value = {"Item": {"ID": "17", "kind": "x"}}
+
+    assert backend.get_node_by_id(17) == {"kind": "x"}
+    backend._node_table.get_item.assert_called_once_with(Key={"ID": "17"})
+
+
+@pytest.mark.parametrize("node", [12, "12"])
+def test_neighbor_metadata_is_keyed_by_text_but_accepts_integers(backend, node):
+    backend._edge_table.query.return_value = {
+        "Items": [{"ID": "e", "Source": "12", "Target": "13", "weight": 2}]
+    }
+
+    neighbors = backend.get_node_neighbors(node, include_metadata=True)
+
+    assert list(neighbors) == ["13"]
+    assert neighbors[13] == neighbors["13"] == {"weight": 2}
+
+
 def test_edge_table_creation_adds_adjacency_indexes():
     resource = Mock()
 

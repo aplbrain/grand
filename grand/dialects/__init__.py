@@ -8,6 +8,8 @@ import networkx as nx
 from networkx.classes.reportviews import EdgeView, OutEdgeView
 from networkx.classes.coreviews import AdjacencyView, AtlasView
 
+from ..backends._node_id import TextKeyDict
+
 
 class _GrandAdjacencyView(AdjacencyView):
     __slots__ = ("_parent", "_pred_or_succ")  # Still uses AtlasView slots names _atlas
@@ -18,19 +20,17 @@ class _GrandAdjacencyView(AdjacencyView):
 
     def __getitem__(self, name):
         if self._pred_or_succ == "pred":
-            return {
-                neighbor: metadata
-                for neighbor, metadata in self._parent.backend.get_node_predecessors(
-                    name, include_metadata=True
-                ).items()
-            }
+            neighbors = self._parent.backend.get_node_predecessors(
+                name, include_metadata=True
+            )
         elif self._pred_or_succ == "succ":
-            return {
-                neighbor: metadata
-                for neighbor, metadata in self._parent.backend.get_node_successors(
-                    name, include_metadata=True
-                ).items()
-            }
+            neighbors = self._parent.backend.get_node_successors(
+                name, include_metadata=True
+            )
+        # Copying to a plain dict would lose the lookup by equivalent IDs.
+        if isinstance(neighbors, TextKeyDict):
+            return neighbors
+        return dict(neighbors.items())
 
     def __len__(self):
         return self._parent.backend.get_node_count()

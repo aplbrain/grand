@@ -7,6 +7,7 @@ from boto3.dynamodb.conditions import Key
 
 from .backend import Backend
 from ._edge_identity import edge_identity
+from ._node_id import TextKeyDict
 
 
 _DEFAULT_DYNAMODB_URL = "http://localhost:4566"
@@ -348,7 +349,7 @@ class DynamoDBBackend(Backend):
             dict: The metadata associated with this node
 
         """
-        response = self._node_table.get_item(Key={self._primary_key: node_name})
+        response = self._node_table.get_item(Key={self._primary_key: str(node_name)})
 
         item = response["Item"]
         item.pop(self._primary_key)
@@ -401,7 +402,7 @@ class DynamoDBBackend(Backend):
             res = self._incident_edges(u)
 
         if include_metadata:
-            results = {}
+            results = TextKeyDict()
             for item in res:
                 key = (
                     item[self._edge_source_key]
@@ -449,7 +450,7 @@ class DynamoDBBackend(Backend):
             res = self._incident_edges(u)
 
         if include_metadata:
-            results = {}
+            results = TextKeyDict()
             for item in res:
                 key = (
                     item[self._edge_source_key]
