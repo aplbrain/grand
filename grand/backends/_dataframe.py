@@ -156,11 +156,18 @@ class DataFrameBackend(Backend):
 
         last = self._allocate_node_ids(count, reserve)
         frame = self._node_df
-        # Include explicit empty cells so existing large integers do not
-        # get rounded to floats. Keep mixed signed and unsigned IDs exact.
+        # Keep mixed signed and unsigned IDs exact. Only NumPy integer
+        # columns need explicit empty cells to avoid rounding to floats.
         name = self._node_df_id_column if frame is None else frame.index.name
         index = pd.Index(ids, name=name, dtype=object)
-        columns = None if frame is None else frame.columns
+        columns = []
+        if frame is not None:
+            columns = [
+                key
+                for key, dtype in frame.dtypes.items()
+                if dtype.kind in "iu"
+                and not isinstance(dtype, pd.api.extensions.ExtensionDtype)
+            ]
         rows = pd.DataFrame(index=index, columns=columns, dtype=object)
         self._node_df = pd.concat([frame, rows], sort=False)
         self._node_index = None

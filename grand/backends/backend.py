@@ -129,12 +129,17 @@ class Backend(abc.ABC):
         last = None
         for _ in range(count):
             candidate = self._next_anonymous_id
-            for _ in range(16):
+            for attempt in range(16):
                 if reserve(candidate):
                     last = candidate
                     self._next_anonymous_id = candidate + 1
                     break
-                candidate = self._free_id_after(candidate)
+                if attempt == 0:
+                    candidate = self._free_id_after(candidate)
+                else:
+                    # Another writer can claim each gap between our read and
+                    # write. Jump ahead without another round trip to probe.
+                    candidate += 1 << (attempt - 1)
             else:
                 raise RuntimeError("Could not reserve a free node ID after 16 attempts")
         return last

@@ -45,9 +45,17 @@ def test_igraph_first_and_deletion_gap():
     assert graph.networkit.addNode() == 0
 
 
+@pytest.mark.filterwarnings("error::FutureWarning")
 def test_dataframe_reserves_endpoints_and_preserves_existing_integers(monkeypatch):
     store = DataFrameBackend(
-        node_df=pd.DataFrame({"id": [2**64 - 1], "keep": [2**53 + 1]}),
+        node_df=pd.DataFrame(
+            {
+                "id": [2**64 - 1],
+                "keep": [2**53 + 1],
+                "nullable": pd.array([2**53 + 1], dtype="Int64"),
+                "value": [1.25],
+            }
+        ),
         edge_df=pd.DataFrame({"Source": [0], "Target": [2]}),
     )
     build_index = Mock(wraps=store._build_node_index)
@@ -57,7 +65,9 @@ def test_dataframe_reserves_endpoints_and_preserves_existing_integers(monkeypatc
     assert graph.networkit.addNodes(100) == 101
     build_index.assert_called_once()
     assert set(graph.networkit.nodes()) == {*range(102), 2**64 - 1}
-    assert int(store.get_node_by_id(2**64 - 1)["keep"]) == 2**53 + 1
+    data = store.get_node_by_id(2**64 - 1)
+    assert int(data["keep"]) == int(data["nullable"]) == 2**53 + 1
+    assert data["value"] == 1.25
 
 
 def test_dataframe_boolean_index_does_not_gain_duplicate_ids():

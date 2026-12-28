@@ -335,6 +335,26 @@ def test_anonymous_inserts_survive_a_race_and_stale_reads(dynamodb, monkeypatch)
         assert dynamodb.get_node_by_id(node) == {}
 
 
+def test_anonymous_insert_can_overtake_a_concurrent_writer(dynamodb, monkeypatch):
+    # A writer making one put per ID can win every race against another
+    # writer that reads the next gap before each put.
+    put = dynamodb._node_table.put_item
+    racing = []
+
+    def race(**kwargs):
+        node = len(racing)
+        dynamodb.add_node(node, {"keep": "racing"})
+        racing.append(node)
+        return put(**kwargs)
+
+    monkeypatch.setattr(dynamodb._node_table, "put_item", race)
+    node = Graph(dynamodb).networkit.addNode()
+    assert node not in racing
+    assert dynamodb.get_node_by_id(node) == {}
+    for other in racing:
+        assert dynamodb.get_node_by_id(other) == {"keep": "racing"}
+
+
 def test_anonymous_inserts_propagate_service_failure(dynamodb, monkeypatch):
     error = RuntimeError("write failed")
     put = Mock(side_effect=error)
