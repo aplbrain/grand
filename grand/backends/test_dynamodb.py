@@ -8,6 +8,8 @@ from unittest.mock import Mock
 import pandas as pd
 import pytest
 
+from grand import Graph
+
 
 if importlib.util.find_spec("boto3") is None:
     boto3 = ModuleType("boto3")
@@ -226,6 +228,15 @@ def test_directed_all_degrees_scan_once(backend):
     backend._edge_table.scan.assert_called_once_with()
 
 
+def test_directed_degrees_preserve_pre_index_endpoint_types(backend):
+    backend._edge_table.scan.return_value = {
+        "Items": [{"ID": "__1__2", "Source": 1, "Target": 2}]
+    }
+    assert backend.degrees() == {1: 1, 2: 1}
+    assert backend.in_degrees() == {2: 1}
+    assert backend.out_degrees() == {1: 1}
+
+
 def test_undirected_bulk_degrees_scan_edges_once_and_deduplicate(backend):
     backend._directed = False
     backend._edge_table.scan.return_value = {
@@ -354,23 +365,25 @@ def test_ingest_checks_endpoints_before_updating_a_legacy_id(dynamodb):
     assert dynamodb.get_edge_by_id("a", "b__c") == {"kind": "second"}
 
 
-def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb):
+@pytest.mark.parametrize("key", ["__1__2", edge_identity("1", "2")])
+@pytest.mark.parametrize("u,v", [(1, 2), (2, 1)])
+def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb, key, u, v):
     # v0.7 stored the original endpoint types on a table without indexes.
     table = _create_dynamo_table("legacy_edges", "key", dynamodb._resource)
-    table.put_item(Item={"key": "__1__2", "Source": 1, "Target": 2, "keep": True})
+    table.put_item(Item={"key": key, "Source": 1, "Target": 2, "keep": True})
     options = dict(dynamodb_url=None, primary_key="key", edge_table_name=table.name)
     with pytest.warns(RuntimeWarning, match="legacy_edges.*upgrade_edge_indexes"):
         graph = DynamoDBBackend(**options)
-    with pytest.raises(ValueError, match="Source.*__1__2"):
+    with pytest.raises(ValueError, match=f"Source.*{key}"):
         graph.upgrade_edge_indexes()
     assert not graph._client.describe_table(TableName=table.name)["Table"].get(
         "GlobalSecondaryIndexes"
     )
 
-    edges = pd.DataFrame({"src": [1], "dst": [2], "weight": [3]})
+    edges = pd.DataFrame({"src": [u], "dst": [v], "weight": [3]})
     graph.ingest_from_edgelist_dataframe(edges, "src", "dst")
     assert table.scan()["Items"] == [
-        {"key": "__1__2", "Source": "1", "Target": "2", "keep": True, "weight": 3}
+        {"key": key, "Source": "1", "Target": "2", "keep": True, "weight": 3}
     ]
     assert set(graph.all_nodes_as_iterable()) == {"1", "2"}
 
@@ -407,10 +420,15 @@ def test_ingest_prefers_current_id_when_both_formats_exist(dynamodb):
     dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
 
     assert dynamodb.get_edge_by_id("u", "v") == {"weight": 1, "kind": "new"}
+    assert dynamodb.all_edges_as_iterable() == [("u", "v")]
+    assert dynamodb.degrees() == {"u": 1, "v": 1}
+    assert dynamodb.get_node_neighbors("v", True) == {"u": {"weight": 1, "kind": "new"}}
     assert dynamodb._edge_table.get_item(Key={"key": "__u__v"})["Item"] == old
 
 
-def test_ingest_batches_by_distinct_keys(dynamodb, monkeypatch):
+@pytest.mark.parametrize("directed", [True, False])
+def test_ingest_batches_by_distinct_keys(dynamodb, monkeypatch, directed):
+    dynamodb._directed = directed
     read = Mock(wraps=dynamodb._client.batch_get_item)
     monkeypatch.setattr(dynamodb._client, "batch_get_item", read)
     client = dynamodb._client
@@ -425,12 +443,18 @@ def test_ingest_batches_by_distinct_keys(dynamodb, monkeypatch):
 
     assert result["node_count"] == 51
     assert result["edge_count"] == len(targets)
-    assert dynamodb.get_edge_by_id("0", "0") == {"weight": len(targets) - 1}
     assert [len(c.kwargs["TransactItems"]) for c in write.call_args_list] == [100, 3]
-    assert [
+    reads = [
         sum(len(r["Keys"]) for r in c.kwargs["RequestItems"].values())
         for c in read.call_args_list
-    ] == [100, 3]
+    ]
+    if directed:
+        assert reads == [100, 3]
+    else:
+        # A loop needs two keys, each non-loop needs four. The first
+        # transaction reads 50 nodes plus 198 candidate edge keys.
+        assert reads == [100, 100, 48, 7]
+    assert dynamodb.get_edge_by_id("0", "0") == {"weight": len(targets) - 1}
 
 
 def test_batches_keep_repeated_edges_in_order_even_for_known_endpoints():
@@ -607,3 +631,118 @@ def test_ingest_empty_dataframe(backend):
     result = backend.ingest_from_edgelist_dataframe(edgelist, "source", "target")
     assert result["node_count"] == 0
     assert result["edge_count"] == 0
+
+
+@pytest.mark.parametrize("u,v", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("batch", [False, True])
+def test_undirected_edge_keeps_first_orientation_after_reopen(dynamodb, u, v, batch):
+    dynamodb.add_edge(u, v, {"weight": 3, "keep": True})
+    graph = DynamoDBBackend(dynamodb_url=None, primary_key="key")
+    if batch:
+        edges = pd.DataFrame({"s": [v], "t": [u], "weight": [7]})
+        graph.ingest_from_edgelist_dataframe(edges, "s", "t")
+    else:
+        graph.add_edge(v, u, {"weight": 7})
+
+    attrs = {"weight": 7, "keep": True}
+    assert graph.all_edges_as_iterable() == [(u, v)]
+    assert graph._edge_table.scan()["Items"] == [
+        {"key": edge_identity("A", "B"), "Source": u, "Target": v, **attrs}
+    ]
+    for a, b in ((u, v), (v, u)):
+        assert graph.get_edge_by_id(a, b) == attrs
+        assert graph.get_node_neighbors(a, True) == {b: attrs}
+        assert list(graph.get_node_predecessors(a)) == [b]
+        assert graph.degree(a) == 1
+    assert graph.degrees() == {u: 1, v: 1}
+    assert dict(Graph(backend=graph).nx.degree(weight="weight")) == {u: 7, v: 7}
+
+
+def test_reverse_rows_fold_in_one_batch_and_across_batches(dynamodb):
+    rows = [("foo", "bar"), ("bar", "foo")]
+    rows.extend(("foo", str(i)) for i in range(50))
+    rows.append(("bar", "foo"))
+    edges = pd.DataFrame(rows, columns=["s", "t"])
+    edges["weight"] = range(len(rows))
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "s", "t")
+    assert result["edge_count"] == len(rows)
+    assert result["node_count"] == 52
+    assert len(dynamodb.all_edges_as_iterable()) == 51
+    assert ("foo", "bar") in dynamodb.all_edges_as_iterable()
+    assert dynamodb.get_edge_by_id("bar", "foo") == {"weight": len(rows) - 1}
+
+
+def test_undirected_pairs_use_text_ids_and_deduplicate_loops(dynamodb):
+    dynamodb.add_edge(2, "10", {"keep": True})
+    edges = pd.DataFrame({"s": [10, 2, "2"], "t": ["2", "2", 2], "n": [3, 4, 5]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "s", "t")
+    assert set(dynamodb.all_edges_as_iterable()) == {("2", "10"), ("2", "2")}
+    assert dynamodb.get_edge_by_id("10", 2) == {"keep": True, "n": 3}
+    assert dynamodb.get_edge_by_id(2, 2) == {"n": 5}
+    assert sorted(dynamodb.get_node_neighbors(2)) == ["10", "2"]
+    assert dynamodb.degrees([2, "2", 10]) == {2: 2, "2": 2, 10: 1}
+    assert dynamodb.degree(2) == 2
+
+
+def test_directed_reciprocals_stay_separate(dynamodb):
+    dynamodb._directed = True
+    dynamodb.add_edge("B", "A", {"keep": True, "weight": 3})
+    edges = pd.DataFrame({"s": ["A", "B"], "t": ["B", "A"], "weight": [7, 9]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "s", "t")
+    assert set(dynamodb.all_edges_as_iterable()) == {("A", "B"), ("B", "A")}
+    assert dynamodb.get_edge_by_id("A", "B") == {"weight": 7}
+    assert dynamodb.get_edge_by_id("B", "A") == {"weight": 9, "keep": True}
+    assert dynamodb.degrees() == {"A": 2, "B": 2}
+
+
+@pytest.mark.parametrize("key", [edge_identity("B", "A"), "__B__A"])
+def test_undirected_updates_preserve_an_older_reverse_id(dynamodb, key):
+    old = {"key": key, "Source": "B", "Target": "A", "keep": True}
+    dynamodb._edge_table.put_item(Item=old)
+    assert dynamodb.get_edge_by_id("A", "B") == {"keep": True}
+    dynamodb.add_edge("A", "B", {"weight": 3})
+    edges = pd.DataFrame({"s": ["A"], "t": ["B"], "kind": ["new"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "s", "t")
+    assert dynamodb._edge_table.scan()["Items"] == [{**old, "weight": 3, "kind": "new"}]
+
+
+@pytest.mark.parametrize("reverse_id", [edge_identity("B", "A"), "__B__A"])
+def test_opposite_records_require_reconciliation(dynamodb, reverse_id):
+    dynamodb.add_edge("A", "B", {"weight": 3})
+    dynamodb._edge_table.put_item(
+        Item={"key": reverse_id, "Source": "B", "Target": "A", "weight": 7}
+    )
+    before = dynamodb._edge_table.scan()["Items"]
+    for read in (
+        lambda: dynamodb.get_edge_by_id("B", "A"),
+        lambda: dynamodb.get_node_neighbors("A", True),
+        lambda: dynamodb.get_node_predecessors("B"),
+        dynamodb.all_edges_as_iterable,
+        dynamodb.degrees,
+    ):
+        with pytest.raises(ValueError, match="Multiple edges.*A.*B.*Reconcile") as exc:
+            read()
+        assert reverse_id in str(exc.value)
+        assert edge_identity("A", "B") in str(exc.value)
+    with pytest.raises(ValueError, match="Reconcile"):
+        dynamodb.add_edge("A", "B", {"weight": 11})
+    with pytest.raises(ValueError, match="Reconcile"):
+        dynamodb.ingest_from_edgelist_dataframe(
+            pd.DataFrame({"s": ["C", "B"], "t": ["D", "A"]}), "s", "t"
+        )
+    assert not dynamodb.has_node("C")
+    assert dynamodb._edge_table.scan()["Items"] == before
+
+
+def test_concurrent_reverse_first_write_keeps_the_winning_order(dynamodb, monkeypatch):
+    update = dynamodb._edge_table.update_item
+
+    def another_writer(**kwargs):
+        edges = pd.DataFrame({"s": ["B"], "t": ["A"], "keep": [True]})
+        dynamodb.ingest_from_edgelist_dataframe(edges, "s", "t")
+        return update(**kwargs)
+
+    monkeypatch.setattr(dynamodb._edge_table, "update_item", another_writer)
+    dynamodb.add_edge("A", "B", {"weight": 7})
+    assert dynamodb.all_edges_as_iterable() == [("B", "A")]
+    assert dynamodb.get_edge_by_id("A", "B") == {"weight": 7, "keep": True}

@@ -90,6 +90,14 @@ G.nx.add_edge("Jordan", "Grand", weight=1)
 print(G.nx.edges(data=True)) # contains attributes, even though graph is stored in networkit
 ```
 
+### Undirected edges in DynamoDB
+
+In an undirected graph, adding B–A after A–B updates the same edge. Grand keeps the original endpoint order and any attributes you leave out. It checks both orders of the current and legacy keys, so an undirected import can read up to four keys per edge.
+
+Use the same `directed` setting for everyone sharing a pair of tables and upgrade all writers together. Older writers can still create a second edge in reverse. If you already have both orientations, Grand reports the two record IDs. Back up both rows and reconcile their attributes before keeping one. If a current and a legacy ID have the same endpoint order, Grand uses the current row and leaves the legacy copy alone.
+
+`get_edge_count()` returns DynamoDB's approximate table count, including any legacy copies. To count the edges Grand sees, `len(backend.all_edges_as_iterable())` scans the table.
+
 ### Gremlin teardown
 
 If you share a Gremlin datastore, pass a unique `graph_id` when you create the backend. Grand uses TinkerPop's `PartitionStrategy` to tag new vertices and edges. Reuse the same ID to reopen the graph. Existing untagged data stays outside it.
