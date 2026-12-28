@@ -186,11 +186,6 @@ class TestBackend:
 
     def test_missing_node_raises(self, backend):
         backend, kwargs = backend
-        xfail_backend(
-            backend,
-            DataFrameBackend,
-            "APL #76: edge-only missing nodes return metadata",
-        )
         b = backend(**kwargs)
 
         assert not b.has_node("missing")
@@ -594,6 +589,133 @@ def test_sql_ingest_performance():
 
 
 class TestDataFrameBackend:
+    @pytest.mark.parametrize("nodes_first", [False, True])
+    def test_explicit_nodes_and_edge_endpoints(self, nodes_first):
+        edges = pd.DataFrame({"Source": ["A", "B"], "Target": ["B", "C"]})
+        backend = DataFrameBackend(
+            directed=True, edge_df=None if nodes_first else edges
+        )
+        graph = Graph(backend=backend).nx
+
+        if nodes_first:
+            graph.add_node("D")
+            assert list(graph) == ["D"]
+            backend.ingest_from_edgelist_dataframe(edges, "Source", "Target")
+        else:
+            assert set(graph) == {"A", "B", "C"}
+            assert "D" not in graph
+            graph.add_node("D")
+
+        assert set(graph) == {"A", "B", "C", "D"}
+        assert len(graph) == 4
+        assert set(graph.edges) == {("A", "B"), ("B", "C")}
+        assert graph.nodes["D"] == {}
+        assert graph.nodes["B"] == {}
+        assert "missing" not in graph
+        with pytest.raises(KeyError):
+            graph.nodes["missing"]
+
+        graph.add_node("D", kind="isolated")
+        graph.add_node("B", kind="middle")
+        graph.add_edge("C", "E")
+        assert dict(backend.all_nodes_as_iterable(include_metadata=True)) == {
+            "A": {},
+            "B": {"kind": "middle"},
+            "C": {},
+            "D": {"kind": "isolated"},
+            "E": {},
+        }
+        assert len(graph) == 5
+        assert set(graph.edges) == {("A", "B"), ("B", "C"), ("C", "E")}
+
+    def test_replace_edges_keeps_only_explicit_nodes_and_new_endpoints(self):
+        backend = DataFrameBackend()
+        graph = Graph(backend=backend).nx
+        graph.add_edge("A", "B")
+        graph.add_node("B", kind="retained")
+        graph.add_node("C", kind="isolated")
+        edges = pd.DataFrame({"u": ["D"], "v": ["E"]})
+        backend.ingest_from_edgelist_dataframe(edges, "u", "v")
+
+        assert "A" not in graph
+        assert set(graph) == {"B", "C", "D", "E"}
+        assert graph.nodes["B"] == {"kind": "retained"}
+        assert graph.has_edge("D", "E")
+        backend.ingest_from_edgelist_dataframe(edges.iloc[:0], "u", "v")
+        assert set(graph) == {"B", "C"}
+        assert len(graph) == 2
+        assert "E" not in graph
+
+    @pytest.mark.parametrize("indexed", [False, True])
+    def test_partial_node_table(self, indexed):
+        edges = pd.DataFrame({"Source": ["A"], "Target": ["B"]})
+        nodes = pd.DataFrame({"key": ["B", "C"], "color": ["red", "blue"]})
+        if indexed:
+            nodes = nodes.set_index("key")
+        backend = DataFrameBackend(
+            edge_df=edges, node_df=nodes, node_df_id_column="key"
+        )
+        graph = Graph(backend=backend).nx
+
+        assert len(graph) == 3
+        assert dict(graph.nodes(data=True)) == {
+            "A": {},
+            "B": {"color": "red"},
+            "C": {"color": "blue"},
+        }
+        assert 0 not in graph
+        assert backend.has_node("A")
+        assert backend.has_node("C")
+        graph.add_node("B", color="green")
+        assert graph.nodes["B"] == {"color": "green"}
+        assert len(graph) == 3
+
+    def test_duplicate_node_ids(self):
+        with pytest.raises(ValueError, match="Node IDs must be unique"):
+            DataFrameBackend(node_df=pd.DataFrame({"id": ["A", "A"]}))
+
+    def test_id_metadata_does_not_override_an_existing_index(self):
+        nodes = pd.DataFrame({"id": [10, 20]}, index=["A", "B"])
+        backend = DataFrameBackend(node_df=nodes)
+        assert backend.all_nodes_as_iterable(True) == [
+            ("A", {"id": 10}),
+            ("B", {"id": 20}),
+        ]
+        by_id = DataFrameBackend(node_df=nodes, node_df_id_column="id")
+        assert by_id.all_nodes_as_iterable() == [10, 20]
+
+    def test_node_index_tracks_backend_writes_only(self):
+        edges = pd.DataFrame({"Source": ["A"], "Target": ["B"]})
+        nodes = pd.DataFrame({"id": ["C"]})
+        backend = DataFrameBackend(edge_df=edges, node_df=nodes)
+        assert backend.get_node_count() == 3
+        edges.loc[0, "Source"] = "other"
+        nodes.loc[0, "id"] = "other"
+        assert set(backend.all_nodes_as_iterable()) == {"A", "B", "C"}
+        assert list(backend.all_edges_as_iterable()) == [("A", "B")]
+
+        backend.ingest_from_edgelist_dataframe(edges, "Source", "Target")
+        assert not backend.has_node("A")
+        edges.loc[0, "Target"] = "changed"
+        assert list(backend.all_edges_as_iterable()) == [("other", "B")]
+        assert set(backend.all_nodes_as_iterable()) == {"other", "B", "C"}
+
+    def test_integer_node_metadata_with_float_column(self):
+        nodes = pd.DataFrame({"id": ["A"], "n": [2**60 + 1], "weight": [1.5]})
+        backend = DataFrameBackend(node_df=nodes)
+        assert isinstance(backend.get_node_by_id("A")["n"], Integral)
+        assert backend.get_node_by_id("A") == {"n": 2**60 + 1, "weight": 1.5}
+
+    def test_tuple_membership_checks_the_whole_id(self):
+        edges = pd.DataFrame({"Source": [1, 2], "Target": [2, 3]})
+        backend = DataFrameBackend(edge_df=edges)
+        graph = Graph(backend=backend).nx
+        assert (1, 2) not in graph
+        pairs = pd.DataFrame({"u": [(1, 2)], "v": [(3, 4)]})
+        backend.ingest_from_edgelist_dataframe(pairs, "u", "v")
+        assert (1, 2) in graph
+        assert graph.nodes[(3, 4)] == {}
+
     @pytest.mark.parametrize("directed", [True, False])
     @pytest.mark.parametrize(
         "dtype, start", [("int64", 2**54), ("uint64", 2**63 + 1)]
@@ -646,6 +768,19 @@ class TestDataFrameBackend:
         assert backend.get_node_count() == 2
         assert backend.all_nodes_as_iterable() == [u, v]
 
+        w = 2**63 + 1
+        backend.add_node(w, {})
+        backend.add_node(u, {})
+        nodes = backend.all_nodes_as_iterable()
+        assert all(isinstance(n, Integral) for n in nodes)
+        assert set(nodes) == {u, v, w}
+        assert backend.get_node_count() == 3
+        assert not backend.has_node(w + 1)
+
+        backend.add_edge(w, -1, {})
+        assert set(backend.all_edges_as_iterable()) == {(u, v), (w, -1)}
+        assert set(backend.all_nodes_as_iterable()) == {u, v, w, -1}
+
     def test_can_create_empty(self):
         b = DataFrameBackend()
         assert b.get_edge_count() == 0
@@ -672,7 +807,12 @@ class TestDataFrameBackend:
             }
         )
 
-        b = DataFrameBackend(edge_df=edges, node_df=nodes)
+        b = DataFrameBackend(
+            edge_df=edges,
+            node_df=nodes,
+            edge_df_source_column="source",
+            edge_df_target_column="target",
+        )
         assert b.get_edge_count() == 5
         assert b.get_node_count() == 5
 

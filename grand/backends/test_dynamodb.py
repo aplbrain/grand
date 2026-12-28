@@ -1,5 +1,6 @@
 import importlib
 import sys
+from threading import Barrier, Lock
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -16,14 +17,20 @@ if importlib.util.find_spec("boto3") is None:
     sys.modules["boto3"] = boto3
     sys.modules["boto3.dynamodb"] = ModuleType("boto3.dynamodb")
     sys.modules["boto3.dynamodb.conditions"] = conditions
+    types = ModuleType("boto3.dynamodb.types")
+    types.TypeSerializer = Mock()
+    types.TypeDeserializer = Mock()
+    sys.modules["boto3.dynamodb.types"] = types
 
 from ._dynamodb import (  # noqa: E402
     _EDGE_SOURCE_INDEX,
     _EDGE_TARGET_INDEX,
     DynamoDBBackend,
     _create_dynamo_table,
+    _independent_batches,
 )
 from ._edge_identity import edge_identity  # noqa: E402
+from .backend import InMemoryCachedBackend  # noqa: E402
 
 
 @pytest.fixture
@@ -223,9 +230,9 @@ def test_add_edge_uses_collision_safe_bounded_identity(backend):
     backend._edge_table.query.return_value = {"Items": []}
 
     backend.add_edge("a__b", "c", {"edge": 1})
-    first = backend._edge_table.put_item.call_args.kwargs["Item"]
+    first = backend._edge_table.update_item.call_args.kwargs["Key"]
     backend.add_edge("a", "b__c", {"edge": 2})
-    second = backend._edge_table.put_item.call_args.kwargs["Item"]
+    second = backend._edge_table.update_item.call_args.kwargs["Key"]
 
     assert first["ID"] != second["ID"]
     assert len(first["ID"]) == len(second["ID"]) == 67
@@ -250,89 +257,326 @@ def test_add_edge_uses_primary_key_lookup_without_index_query(backend):
     backend._edge_table.query.assert_not_called()
 
 
-def test_add_edge_updates_legacy_dynamodb_item_in_place(backend):
-    backend._node_table.get_item.return_value = {"Item": {"ID": "exists"}}
-    backend._edge_table.get_item.return_value = {}
-    backend._edge_table.query.return_value = {
-        "Items": [
-            {
-                "ID": "__A__B",
-                "Source": "A",
-                "Target": "B",
-                "old": True,
-            }
-        ]
-    }
-
-    backend.add_edge("A", "B", {"new": True})
-
-    item = backend._edge_table.put_item.call_args.kwargs["Item"]
-    assert item == {
-        "ID": "__A__B",
-        "Source": "A",
-        "Target": "B",
-        "old": True,
-        "new": True,
-    }
-    assert item["ID"] != edge_identity("A", "B")
+@pytest.fixture
+def dynamodb(monkeypatch):
+    moto = pytest.importorskip("moto")
+    monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
+    with moto.mock_aws():
+        yield DynamoDBBackend(dynamodb_url=None, primary_key="key")
 
 
-def test_ingest_dataframe_is_pandas_2_compatible_without_cloud_resources(backend):
-    edge_writer = Mock()
-    node_writer = Mock()
-    backend._edge_table.batch_writer.return_value.__enter__ = Mock(
-        return_value=edge_writer
-    )
-    backend._edge_table.batch_writer.return_value.__exit__ = Mock(return_value=False)
-    backend._node_table.batch_writer.return_value.__enter__ = Mock(
-        return_value=node_writer
-    )
-    backend._node_table.batch_writer.return_value.__exit__ = Mock(return_value=False)
-    edgelist = pd.DataFrame(
-        {
-            "source": [1, 2],
-            "target": [2, 3],
-            "weight": [0.5, 1.5],
-        }
+def test_add_edge_updates_legacy_dynamodb_item_in_place(dynamodb):
+    old = {"key": "__A__B", "Source": "A", "Target": "B", "old": True}
+    dynamodb._edge_table.put_item(Item=old)
+    dynamodb.add_edge("A", "B", {"new": True})
+    assert dynamodb._edge_table.scan()["Items"] == [{**old, "new": True}]
+
+
+def test_add_node_updates_only_supplied_attributes(dynamodb):
+    attrs = {"type": "cell", "label": "a"}
+    dynamodb.add_node("u", attrs)
+    dynamodb.add_node("u", {"label": "b", "a.b": 1})
+    dynamodb.add_node("u", {})
+
+    assert attrs == {"type": "cell", "label": "a"}
+    assert dynamodb.get_node_by_id("u") == {"type": "cell", "label": "b", "a.b": 1}
+
+
+def test_ingest_preserves_node_and_edge_metadata(dynamodb):
+    dynamodb.add_node("u", {"type": "cell"})
+    dynamodb.add_node("v", {"label": "v"})
+    dynamodb.add_edge("u", "v", {"weight": 2, "kind": "old"})
+    edges = pd.DataFrame(
+        {"src": ["u", "v"], "dst": ["v", "w"], "kind": ["new", "other"]}
     )
 
-    result = backend.ingest_from_edgelist_dataframe(edgelist, "source", "target")
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    dynamodb.ingest_from_edgelist_dataframe(edges[["src", "dst"]], "src", "dst")
 
     assert result["node_count"] == 3
     assert result["edge_count"] == 2
-    assert [call.kwargs["Item"] for call in edge_writer.put_item.call_args_list] == [
-        {
-            "ID": edge_identity(1, 2),
-            "Source": "1",
-            "Target": "2",
-            "weight": 0.5,
-        },
-        {
-            "ID": edge_identity(2, 3),
-            "Source": "2",
-            "Target": "3",
-            "weight": 1.5,
-        },
+    assert dict(dynamodb.all_nodes_as_iterable(True)) == {
+        "u": {"type": "cell"},
+        "v": {"label": "v"},
+        "w": {},
+    }
+    assert dynamodb.get_edge_by_id("u", "v") == {"weight": 2, "kind": "new"}
+    assert dynamodb.get_edge_by_id("v", "w") == {"kind": "other"}
+
+
+def test_ingest_repeated_edges_and_self_loops(dynamodb):
+    edges = pd.DataFrame(
+        {"src": [1, 1, 2], "dst": [2, 2, 2], "weight": pd.array([1, 2, 3], "Int64")}
+    )
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert result["node_count"] == 2
+    assert result["edge_count"] == 3
+    assert set(dynamodb.all_edges_as_iterable()) == {("1", "2"), ("2", "2")}
+    assert dynamodb.get_edge_by_id("1", "2") == {"weight": 2}
+    assert dynamodb.get_edge_by_id("2", "2") == {"weight": 3}
+
+
+@pytest.mark.parametrize("column", ["key", "Source", "Target"])
+def test_ingest_rejects_reserved_columns(dynamodb, column):
+    edges = pd.DataFrame({"src": ["u"], "dst": ["v"], column: ["other"]})
+    with pytest.raises(KeyError, match=column):
+        dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert not dynamodb.all_nodes_as_iterable()
+    assert not dynamodb.all_edges_as_iterable()
+
+
+def test_ingest_checks_endpoints_before_updating_a_legacy_id(dynamodb):
+    old = {"key": "__a__b__c", "Source": "a__b", "Target": "c", "weight": 2}
+    dynamodb._edge_table.put_item(Item=old)
+    edges = pd.DataFrame(
+        {"src": ["a__b", "a"], "dst": ["c", "b__c"], "kind": ["first", "second"]}
+    )
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert len(dynamodb.all_edges_as_iterable()) == 2
+    assert dynamodb.get_edge_by_id("a__b", "c") == {"weight": 2, "kind": "first"}
+    assert dynamodb.get_edge_by_id("a", "b__c") == {"kind": "second"}
+
+
+def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb):
+    # v0.7 stored the original endpoint types on a table without indexes.
+    table = _create_dynamo_table("legacy_edges", "key", dynamodb._resource)
+    table.put_item(Item={"key": "__1__2", "Source": 1, "Target": 2, "keep": True})
+    graph = DynamoDBBackend(
+        dynamodb_url=None, primary_key="key", edge_table_name=table.name
+    )
+    edges = pd.DataFrame({"src": [1], "dst": [2], "weight": [3]})
+    graph.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert table.scan()["Items"] == [
+        {"key": "__1__2", "Source": "1", "Target": "2", "keep": True, "weight": 3}
     ]
-    assert [call.kwargs["Item"] for call in node_writer.put_item.call_args_list] == [
-        {"ID": "1"},
-        {"ID": "2"},
-        {"ID": "3"},
+    assert set(graph.all_nodes_as_iterable()) == {"1", "2"}
+
+
+def test_ingest_cannot_reassign_a_legacy_edge_after_reading_it(dynamodb, monkeypatch):
+    old = {"key": "__a__b__c", "Source": "a__b", "Target": "c"}
+    other = {**old, "Source": "a", "Target": "b__c", "weight": 3}
+    dynamodb._edge_table.put_item(Item=old)
+    client = dynamodb._client
+    write = client.transact_write_items
+
+    def replace_edge(**kwargs):
+        dynamodb._edge_table.put_item(Item=other)
+        return write(**kwargs)
+
+    monkeypatch.setattr(client, "transact_write_items", replace_edge)
+    edges = pd.DataFrame({"src": ["a__b"], "dst": ["c"], "kind": ["new"]})
+    with pytest.raises(client.exceptions.TransactionCanceledException):
+        dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert dynamodb._edge_table.scan()["Items"] == [other]
+    assert not dynamodb.all_nodes_as_iterable()
+
+
+def test_ingest_prefers_current_id_when_both_formats_exist(dynamodb):
+    dynamodb.add_edge("u", "v", {"weight": 1})
+    old = {"key": "__u__v", "Source": "u", "Target": "v", "weight": 2}
+    dynamodb._edge_table.put_item(Item=old)
+    edges = pd.DataFrame({"src": ["u"], "dst": ["v"], "kind": ["new"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert dynamodb.get_edge_by_id("u", "v") == {"weight": 1, "kind": "new"}
+    assert dynamodb._edge_table.get_item(Key={"key": "__u__v"})["Item"] == old
+
+
+def test_ingest_batches_by_distinct_keys(dynamodb, monkeypatch):
+    read = Mock(wraps=dynamodb._client.batch_get_item)
+    monkeypatch.setattr(dynamodb._client, "batch_get_item", read)
+    client = dynamodb._client
+    write = Mock(wraps=client.transact_write_items)
+    monkeypatch.setattr(client, "transact_write_items", write)
+
+    # 50 nodes and 50 edges fit in one transaction. Repeat an edge at
+    # capacity and again after crossing the boundary.
+    targets = [*range(50), 0, 50, 0]
+    edges = pd.DataFrame({"src": 0, "dst": targets, "weight": range(len(targets))})
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert result["node_count"] == 51
+    assert result["edge_count"] == len(targets)
+    assert dynamodb.get_edge_by_id("0", "0") == {"weight": len(targets) - 1}
+    assert [len(c.kwargs["TransactItems"]) for c in write.call_args_list] == [100, 3]
+    assert [
+        sum(len(r["Keys"]) for r in c.kwargs["RequestItems"].values())
+        for c in read.call_args_list
+    ] == [100, 3]
+
+
+def test_batches_keep_repeated_edges_in_order_even_for_known_endpoints():
+    first = (set(), {("a", "b"): {"weight": 1}})
+    independent = (set(), {("a", "c"): {"weight": 2}})
+    last = (set(), {("a", "b"): {"weight": 3}})
+    assert list(_independent_batches([first, independent, last])) == [
+        [first, independent],
+        [last],
     ]
 
 
-def test_ingest_empty_dataframe_is_pandas_2_compatible(backend):
-    edge_context = Mock()
-    edge_context.__enter__ = Mock(return_value=Mock())
-    edge_context.__exit__ = Mock(return_value=False)
-    node_context = Mock()
-    node_context.__enter__ = Mock(return_value=Mock())
-    node_context.__exit__ = Mock(return_value=False)
-    backend._edge_table.batch_writer.return_value = edge_context
-    backend._node_table.batch_writer.return_value = node_context
+def test_independent_batches_reach_the_write_step_together(dynamodb, monkeypatch):
+    edges = pd.DataFrame({"src": ["a", "c", "e"], "dst": ["b", "d", "f"]})
+    client = dynamodb._client
+    read, write = client.batch_get_item, client.transact_write_items
+    ready = Barrier(3, timeout=5)
+    # Moto's in-memory tables aren't thread-safe. Serialize only the mock I/O.
+    lock = Lock()
+
+    def read_keys(**kwargs):
+        with lock:
+            return read(**kwargs)
+
+    def write_edges(**kwargs):
+        ready.wait()
+        with lock:
+            return write(**kwargs)
+
+    monkeypatch.setattr("grand.backends._dynamodb._ITEM_LIMIT", 3)
+    monkeypatch.setattr(client, "batch_get_item", read_keys)
+    monkeypatch.setattr(client, "transact_write_items", write_edges)
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert result["node_count"] == 6
+    assert set(dynamodb.all_nodes_as_iterable()) == set("abcdef")
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b"), ("c", "d"), ("e", "f")}
+
+
+def test_failed_batch_stops_dependent_edges_and_waits_for_peers(dynamodb, monkeypatch):
+    edges = pd.DataFrame({"src": ["c", "a", "c"], "dst": ["d", "b", "e"]})
+    ingest = dynamodb._ingest_batch
+    ready = Barrier(2, timeout=5)
+
+    def fail_one(nodes, batch):
+        ready.wait()
+        if "c" in nodes:
+            raise RuntimeError("interrupted")
+        ingest(nodes, batch)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("grand.backends._dynamodb._ITEM_LIMIT", 3)
+        patch.setattr(dynamodb, "_ingest_batch", fail_one)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert set(dynamodb.all_nodes_as_iterable()) == {"a", "b"}
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b")}
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b"), ("c", "d"), ("c", "e")}
+
+
+def test_ingest_splits_oversized_transactions(dynamodb, monkeypatch):
+    client = dynamodb._client
+    write = client.transact_write_items
+
+    def reject_large_batch(TransactItems):
+        if len(TransactItems) > 3:
+            raise client.exceptions.ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationException",
+                        "Message": "Transaction payload size cannot exceed 4MB.",
+                    }
+                },
+                "TransactWriteItems",
+            )
+        return write(TransactItems=TransactItems)
+
+    monkeypatch.setattr(client, "transact_write_items", reject_large_batch)
+    edges = pd.DataFrame({"src": ["a", "a", "b"], "dst": ["b", "c", "d"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert set(dynamodb.all_nodes_as_iterable()) == {"a", "b", "c", "d"}
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b"), ("a", "c"), ("b", "d")}
+
+
+def test_ingest_retries_unprocessed_keys(dynamodb, monkeypatch):
+    dynamodb.add_node("u", {"type": "cell"})
+    read = dynamodb._client.batch_get_item
+
+    def partial_read(RequestItems):
+        if len(RequestItems) == 1:
+            return read(RequestItems=RequestItems)
+        nodes, edges = dynamodb._node_table_name, dynamodb._edge_table_name
+        result = read(RequestItems={edges: RequestItems[edges]})
+        result["UnprocessedKeys"] = {nodes: RequestItems[nodes]}
+        return result
+
+    monkeypatch.setattr(dynamodb._client, "batch_get_item", partial_read)
+    edges = pd.DataFrame({"src": ["u"], "dst": ["v"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert dynamodb.get_node_by_id("u") == {"type": "cell"}
+    assert dynamodb.has_node("v")
+
+
+def test_ingest_does_not_write_after_incomplete_reads(dynamodb, monkeypatch):
+    client = dynamodb._client
+    monkeypatch.setattr("grand.backends._dynamodb.time.sleep", lambda _: None)
+    monkeypatch.setattr(
+        client,
+        "batch_get_item",
+        lambda RequestItems: {"Responses": {}, "UnprocessedKeys": RequestItems},
+    )
+    write = Mock()
+    monkeypatch.setattr(client, "transact_write_items", write)
+    with pytest.raises(RuntimeError, match="all requested graph keys"):
+        dynamodb.ingest_from_edgelist_dataframe(
+            pd.DataFrame({"src": ["u"], "dst": ["v"]}), "src", "dst"
+        )
+    write.assert_not_called()
+
+
+def test_ingest_does_not_overwrite_a_concurrently_created_node(dynamodb, monkeypatch):
+    client = dynamodb._client
+    write = client.transact_write_items
+
+    def concurrent_insert(**kwargs):
+        dynamodb.add_node("u", {"type": "cell"})
+        return write(**kwargs)
+
+    monkeypatch.setattr(client, "transact_write_items", concurrent_insert)
+    edges = pd.DataFrame({"src": ["u"], "dst": ["v"]})
+    with pytest.raises(client.exceptions.TransactionCanceledException):
+        dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert dynamodb.get_node_by_id("u") == {"type": "cell"}
+    assert not dynamodb.has_node("v")
+    assert not dynamodb.all_edges_as_iterable()
+
+
+def test_ingest_can_resume_after_an_interrupted_batch(dynamodb, monkeypatch):
+    edges = pd.DataFrame({"src": range(100), "dst": range(1, 101)})
+    cached = InMemoryCachedBackend(dynamodb, maxsize=10, ttl=60)
+    assert not cached.all_edges_as_iterable()
+    client = dynamodb._client
+    write = client.transact_write_items
+    calls = 0
+
+    def interrupt(**kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("interrupted")
+        return write(**kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "transact_write_items", interrupt)
+        with pytest.raises(RuntimeError, match="interrupted"):
+            cached.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    stored = dynamodb.all_edges_as_iterable()
+    assert 1 < len(stored) < len(edges)
+    assert set(cached.all_edges_as_iterable()) == set(stored)
+    assert set(dynamodb.all_nodes_as_iterable()) == {n for pair in stored for n in pair}
+
+    dynamodb.add_node("0", {"type": "cell"})
+    dynamodb.add_edge("0", "1", {"weight": 2})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert len(dynamodb.all_edges_as_iterable()) == 100
+    assert dynamodb.get_node_by_id("0") == {"type": "cell"}
+    assert dynamodb.get_edge_by_id("0", "1") == {"weight": 2}
+
+
+def test_ingest_empty_dataframe(backend):
     edgelist = pd.DataFrame(columns=["source", "target"])
-
     result = backend.ingest_from_edgelist_dataframe(edgelist, "source", "target")
-
     assert result["node_count"] == 0
     assert result["edge_count"] == 0

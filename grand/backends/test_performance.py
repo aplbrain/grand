@@ -72,6 +72,21 @@ def test_dataframe_incremental_edge_insertion():
     assert backend.get_edge_count() == 250
 
 
+def test_dataframe_nodes_with_partial_metadata():
+    edges = pd.DataFrame({"Source": range(5000), "Target": range(1, 5001)})
+    nodes = pd.DataFrame({"id": range(0, 5000, 10), "kind": "labeled"})
+    backend = DataFrameBackend(edge_df=edges, node_df=nodes)
+    backend.add_node(-1, {"kind": "isolated"})
+
+    for i in range(500):
+        assert backend.get_node_count() == 5002
+        assert backend.has_node(i)
+        assert not backend.has_node(5001 + i)
+    records = dict(backend.all_nodes_as_iterable(include_metadata=True))
+    assert records[-1] == {"kind": "isolated"}
+    assert records[5000] == {}
+
+
 @pytest.mark.parametrize(
     "backend",
     [
