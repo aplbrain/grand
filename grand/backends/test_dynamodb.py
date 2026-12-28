@@ -358,15 +358,26 @@ def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb):
     # v0.7 stored the original endpoint types on a table without indexes.
     table = _create_dynamo_table("legacy_edges", "key", dynamodb._resource)
     table.put_item(Item={"key": "__1__2", "Source": 1, "Target": 2, "keep": True})
-    graph = DynamoDBBackend(
-        dynamodb_url=None, primary_key="key", edge_table_name=table.name
+    options = dict(dynamodb_url=None, primary_key="key", edge_table_name=table.name)
+    with pytest.warns(RuntimeWarning, match="legacy_edges.*upgrade_edge_indexes"):
+        graph = DynamoDBBackend(**options)
+    with pytest.raises(ValueError, match="Source.*__1__2"):
+        graph.upgrade_edge_indexes()
+    assert not graph._client.describe_table(TableName=table.name)["Table"].get(
+        "GlobalSecondaryIndexes"
     )
+
     edges = pd.DataFrame({"src": [1], "dst": [2], "weight": [3]})
     graph.ingest_from_edgelist_dataframe(edges, "src", "dst")
     assert table.scan()["Items"] == [
         {"key": "__1__2", "Source": "1", "Target": "2", "keep": True, "weight": 3}
     ]
     assert set(graph.all_nodes_as_iterable()) == {"1", "2"}
+
+    graph.upgrade_edge_indexes()
+    reopened = DynamoDBBackend(**options)
+    assert list(reopened.get_node_neighbors("1")) == ["2"]
+    assert reopened.get_edge_by_id("1", "2") == {"keep": True, "weight": 3}
 
 
 def test_ingest_cannot_reassign_a_legacy_edge_after_reading_it(dynamodb, monkeypatch):
