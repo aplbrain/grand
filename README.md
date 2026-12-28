@@ -86,6 +86,19 @@ G.nx.add_edge("Jordan", "Grand", weight=1)
 print(G.nx.edges(data=True)) # contains attributes, even though graph is stored in networkit
 ```
 
+### Gremlin teardown
+
+If you share a Gremlin datastore, pass a unique `graph_id` when you create the backend. Grand uses TinkerPop's `PartitionStrategy` to tag new vertices and edges. Reuse the same ID to reopen the graph. Existing untagged data stays outside it.
+
+```python
+from grand.backends._gremlin import GremlinBackend
+
+backend = GremlinBackend(g, graph_id="experiment-42")
+backend.teardown(yes_i_am_sure=True)
+```
+
+Use a traversal source `g` that can see **all** incident edges. Dropping a vertex also removes its edges, so Grand refuses teardown if it finds a connection outside the graph. Calling `teardown()` without confirmation does nothing. A backend created without a `graph_id` cannot tear down a graph.
+
 ## Current Support
 
 <table><tr>
