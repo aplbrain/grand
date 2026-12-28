@@ -136,6 +136,43 @@ class DataFrameBackend(Backend):
         """
         return
 
+    def _add_anonymous_nodes(self, count):
+        # Reserve strictly increasing IDs against the same index, then append
+        # the whole batch without rebuilding the endpoint index for each row.
+        if count <= 0:
+            return None
+        occupied = self._node_ids()
+        # A Boolean index rejects 0 and 1, but the mixed index produced by
+        # appending integers would treat them as duplicates of False and True.
+        if pd.api.types.is_bool_dtype(occupied.dtype):
+            occupied = occupied.astype(object)
+        ids = []
+
+        def reserve(node):
+            if node in occupied:
+                return False
+            ids.append(node)
+            return True
+
+        last = self._allocate_node_ids(count, reserve)
+        frame = self._node_df
+        # Keep mixed signed and unsigned IDs exact. Only NumPy integer
+        # columns need explicit empty cells to avoid rounding to floats.
+        name = self._node_df_id_column if frame is None else frame.index.name
+        index = pd.Index(ids, name=name, dtype=object)
+        columns = []
+        if frame is not None:
+            columns = [
+                key
+                for key, dtype in frame.dtypes.items()
+                if dtype.kind in "iu"
+                and not isinstance(dtype, pd.api.extensions.ExtensionDtype)
+            ]
+        rows = pd.DataFrame(index=index, columns=columns, dtype=object)
+        self._node_df = pd.concat([frame, rows], sort=False)
+        self._node_index = None
+        return last
+
     def add_node(self, node_name: Hashable, metadata: dict) -> Hashable:
         """
         Add a new node to the graph.

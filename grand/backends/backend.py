@@ -102,6 +102,67 @@ class Backend(abc.ABC):
         for node, metadata in nodes_for_adding:
             self.add_node(node, {**attr, **metadata})
 
+    # Only local stores where the caller serializes mutations can opt into
+    # check-then-add. Shared stores must implement their own conditional insert.
+    _local_nodes = False
+
+    def _try_create_node(self, node: int) -> bool:
+        """Create an empty node. Return False only if the ID is already taken."""
+        if not self._local_nodes:
+            raise NotImplementedError(
+                f"{type(self).__name__} cannot reserve anonymous node IDs. "
+                "Use an explicit ID with add_node instead."
+            )
+        if self.has_node(node):
+            return False
+        self.add_node(node, {})
+        return True
+
+    # A hint shared by both dialects, including on graphs from older pickles.
+    _next_anonymous_id = 0
+
+    def _add_anonymous_nodes(self, count: int) -> int | None:
+        """Return the last new ID. Only a successful insert claims an ID."""
+        return self._allocate_node_ids(count, self._try_create_node)
+
+    def _allocate_node_ids(self, count, reserve):
+        last = None
+        for _ in range(count):
+            candidate = self._next_anonymous_id
+            for attempt in range(16):
+                if reserve(candidate):
+                    last = candidate
+                    self._next_anonymous_id = candidate + 1
+                    break
+                if attempt == 0:
+                    candidate = self._free_id_after(candidate)
+                else:
+                    # Another writer can claim each gap between our read and
+                    # write. Jump ahead without another round trip to probe.
+                    candidate += 1 << (attempt - 1)
+            else:
+                raise RuntimeError("Could not reserve a free node ID after 16 attempts")
+        return last
+
+    def _free_id_after(self, taken: int) -> int:
+        # On reopening a dense graph, find the end in logarithmically many
+        # point lookups. For sparse IDs any gap is fine. A concurrent writer
+        # can take the result, so the caller still has to try the insert.
+        for power in range(63):
+            free = taken + (1 << power)
+            if not self.has_node(free):
+                break
+            taken = free
+        else:
+            raise RuntimeError("Could not find a free node ID")
+        while free - taken > 1:
+            middle = (taken + free) // 2
+            if self.has_node(middle):
+                taken = middle
+            else:
+                free = middle
+        return free
+
     def get_node_by_id(self, node_name: Hashable):
         """
         Return the data associated with a node.
@@ -532,6 +593,8 @@ class InMemoryCachedBackend(CachedBackend):
         cached = self._cache_factory()(snapshot)
 
         def wrapped(*args, **kwargs):
+            if method == "get_node_count" and kwargs.get("exact"):
+                return snapshot(*args, **kwargs)
             # A transaction may roll back. Keep uncommitted values out of the cache.
             if not getattr(self.backend, "_cache_reads", True):
                 return snapshot(*args, **kwargs)
@@ -549,6 +612,14 @@ class InMemoryCachedBackend(CachedBackend):
         try:
             self.backend._update_attributes(ids, changes)
         finally:
+            if self._dirty_cache_on_write:
+                self.clear_cache()
+
+    def _add_anonymous_nodes(self, count):
+        try:
+            return self.backend._add_anonymous_nodes(count)
+        finally:
+            # A bulk call can fail after some inserts have succeeded.
             if self._dirty_cache_on_write:
                 self.clear_cache()
 

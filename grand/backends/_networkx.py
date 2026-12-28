@@ -9,6 +9,7 @@ from .backend import Backend
 
 class NetworkXBackend(Backend):
     _live_attributes = True
+    _local_nodes = True
 
     @property
     def _graph_attributes(self):
@@ -135,6 +136,7 @@ class NetworkXBackend(Backend):
         Remove every node and edge.
         """
         self._nx_graph.clear()
+        self._next_anonymous_id = 0
 
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Collection:
         """

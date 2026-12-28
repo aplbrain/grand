@@ -310,9 +310,7 @@ class IGraphDialect(nx.Graph):
         self.parent = parent
 
     def add_vertices(self, num_verts: int):
-        old_max = len(self.vs)
-        for new_v_index in range(num_verts):
-            self.parent.backend.add_node(new_v_index + old_max, {})
+        self.parent.backend._add_anonymous_nodes(num_verts)
 
     @property
     def vs(self):
@@ -349,10 +347,8 @@ class NetworkitDialect:
     def __init__(self, parent: "Graph") -> None:
         self.parent = parent
 
-    def addNode(self):
-        new_id = self.parent.backend.get_node_count()
-        self.parent.backend.add_node(new_id, {})
-        return new_id
+    def addNode(self) -> int:
+        return self.parent.backend._add_anonymous_nodes(1)
 
     def addEdge(self, u: Hashable, v: Hashable) -> None:
         self.parent.backend.add_edge(u, v, {})
@@ -372,10 +368,9 @@ class NetworkitDialect:
     def hasEdge(self, u, v) -> bool:
         return self.parent.backend.has_edge(u, v)
 
-    def addNodes(self, numberOfNewNodes: int) -> int:
-        for _ in range(numberOfNewNodes):
-            r = self.addNode()
-        return r
+    def addNodes(self, numberOfNewNodes: int) -> int | None:
+        """Return the last ID allocated, or None if no nodes were requested."""
+        return self.parent.backend._add_anonymous_nodes(numberOfNewNodes)
 
     def hasNode(self, u) -> bool:
         return self.parent.backend.has_node(u)

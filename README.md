@@ -67,6 +67,10 @@ assert len(G.nx.nodes()) == 6
 assert len(G.igraph.vs) == 6
 ```
 
+`G.igraph.add_vertices(n)`, `G.networkit.addNode()` and `G.networkit.addNodes(n)` share an integer ID allocator. On a new graph IDs start at 0. Existing IDs are skipped, so after deletions or named inserts you shouldn't assume the new IDs are consecutive. `addNode()` returns the new ID, `addNodes(n)` returns the last one, and `add_vertices(n)` returns `None`.
+
+SQL and DynamoDB reserve each ID when they insert it. Both store IDs as text, so an existing `"1"` rules out `1`. Serialize writes to in-memory graphs. With Gremlin, use explicit IDs. Grand can't enforce uniqueness on the `__id` property across Gremlin stores, so anonymous insertion raises `NotImplementedError` before writing.
+
 You should be able to use the "dialect" objects the same way you'd use a real graph from the constituent libraries. For example, here is a NetworkX algorithm running on NetworkX graphs alongside Grand graphs:
 
 ```python
@@ -121,7 +125,11 @@ In an undirected graph, adding B–A after A–B updates the same edge. Grand ke
 
 Use the same `directed` setting for everyone sharing a pair of tables and upgrade all writers together. Older writers can still create a second edge in reverse. If you already have both orientations, Grand reports the two record IDs. Back up both rows and reconcile their attributes before keeping one. If a current and a legacy ID have the same endpoint order, Grand uses the current row and leaves the legacy copy alone.
 
-`get_edge_count()` returns DynamoDB's approximate table count, including any legacy copies. To count the edges Grand sees, `len(backend.all_edges_as_iterable())` scans the table.
+### DynamoDB counts
+
+`get_node_count()` and `get_edge_count()` return DynamoDB's table estimates, which can lag writes. This also applies to the counts exposed through the dialects. Grand never uses these estimates to allocate IDs.
+
+`backend.get_node_count(exact=True)` scans the entire node table with strongly consistent reads. Pause writers if you need a stable count. The pages don't form an atomic snapshot. The edge estimate includes any legacy copies. To count the edges Grand sees, `len(backend.all_edges_as_iterable())` scans the edge table.
 
 ### Gremlin teardown
 

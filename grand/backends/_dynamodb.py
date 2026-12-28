@@ -306,6 +306,13 @@ class DynamoDBBackend(Backend):
             # The node is already present and there is nothing to update.
             pass
 
+    def _try_create_node(self, node: int) -> bool:
+        try:
+            self._node_table.put_item(**self._new_node(str(node)))
+        except self._client.exceptions.ConditionalCheckFailedException:
+            return False
+        return True
+
     def _scan_table(self, table, scan_kwargs: dict = None):
         done = False
         start_key = None
@@ -644,17 +651,21 @@ class DynamoDBBackend(Backend):
             ]
         )
 
-    def get_node_count(self) -> int:
+    def get_node_count(self, *, exact: bool = False) -> int:
+        """Return DynamoDB's approximate item count, which can lag writes.
+
+        With exact=True, count the rows using a strongly consistent table scan.
+        Pause writers for a stable count across pages.
         """
-        Get an integer count of the number of nodes in this graph.
-
-        Arguments:
-            None
-
-        Returns:
-            int: The count of nodes
-
-        """
+        if exact:
+            options = {"Select": "COUNT", "ConsistentRead": True}
+            count = 0
+            while True:
+                page = self._node_table.scan(**options)
+                count += page["Count"]
+                if not page.get("LastEvaluatedKey"):
+                    return count
+                options["ExclusiveStartKey"] = page["LastEvaluatedKey"]
         return self._client.describe_table(TableName=self._node_table_name)["Table"][
             "ItemCount"
         ]
