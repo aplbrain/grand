@@ -145,19 +145,17 @@ class DataFrameBackend(Backend):
                 for node_id, row in self._node_df.iterrows()
             ]
 
-        else:
-            nodes = pd.unique(
-                pd.concat(
-                    [
-                        self._edge_df[self._edge_df_source_column],
-                        self._edge_df[self._edge_df_target_column],
-                    ],
-                    ignore_index=True,
-                )
-            )
-            return [
-                (node_id, {}) if include_metadata else node_id for node_id in nodes
-            ]
+        nodes = self._edge_node_ids()
+        return [(node_id, {}) if include_metadata else node_id for node_id in nodes]
+
+    def _edge_node_ids(self):
+        sources = self._edge_df[self._edge_df_source_column]
+        targets = self._edge_df[self._edge_df_target_column]
+        # Concatenating int64 and uint64 columns can round both to float64.
+        if sources.dtype != targets.dtype:
+            sources = sources.astype(object)
+            targets = targets.astype(object)
+        return pd.unique(pd.concat([sources, targets], ignore_index=True))
 
     def has_node(self, u: Hashable) -> bool:
         """
@@ -263,18 +261,24 @@ class DataFrameBackend(Backend):
             Generator: A generator of all edges (arbitrary sort)
 
         """
-        for _, row in self._edge_df.iterrows():
-            if include_metadata:
-                yield (
-                    row[self._edge_df_source_column],
-                    row[self._edge_df_target_column],
-                    dict(row),
-                )
-            else:
-                yield (
-                    row[self._edge_df_source_column],
-                    row[self._edge_df_target_column],
-                )
+        source = self._edge_df_source_column
+        target = self._edge_df_target_column
+        if include_metadata:
+            for row in self._edge_records(self._edge_df, include_endpoints=True):
+                yield row[source], row[target], row
+        else:
+            yield from zip(self._edge_df[source], self._edge_df[target])
+
+    def _edge_records(self, edges: pd.DataFrame, *, include_endpoints=False):
+        # iterrows() can cast integer node IDs to floats when an edge has a
+        # floating-point weight. Tuples preserve each column's own values.
+        columns = list(edges.columns)
+        for values in edges.itertuples(index=False, name=None):
+            record = dict(zip(columns, values))
+            if not include_endpoints:
+                record.pop(self._edge_df_source_column)
+                record.pop(self._edge_df_target_column)
+            yield record
 
     def get_node_by_id(self, node_name: Hashable):
         """
@@ -305,161 +309,46 @@ class DataFrameBackend(Backend):
             dict: Metadata associated with this edge
 
         """
-        if self._directed:
-            result = self._edge_df[
-                (self._edge_df[self._edge_df_source_column] == u)
-                & (self._edge_df[self._edge_df_target_column] == v)
-            ]
-            if len(result):
-                return self._edge_as_dict(result.iloc[0])
-
-        else:
-            left = self._edge_df[
-                (self._edge_df[self._edge_df_source_column] == u)
-                & (self._edge_df[self._edge_df_target_column] == v)
-            ]
-            if len(left):
-                return self._edge_as_dict(left.iloc[0])
-            right = self._edge_df[
-                (self._edge_df[self._edge_df_source_column] == v)
-                & (self._edge_df[self._edge_df_target_column] == u)
-            ]
-            if len(right):
-                return self._edge_as_dict(right.iloc[0])
+        sources = self._edge_df[self._edge_df_source_column]
+        targets = self._edge_df[self._edge_df_target_column]
+        matches = self._edge_df[(sources == u) & (targets == v)]
+        if matches.empty and not self._directed:
+            matches = self._edge_df[(sources == v) & (targets == u)]
+        if matches.empty:
+            return None
+        return next(self._edge_records(matches))
 
     def get_node_neighbors(self, u: Hashable, include_metadata: bool = False):
-        """
-        Get a generator of all downstream nodes from this node.
-
-        Arguments:
-            u (Hashable): The source node ID
-
-        Returns:
-            Generator
-
-        """
-
-        if include_metadata:
-            if self._directed:
-                return {
-                    (r[self._edge_df_target_column]): self._edge_as_dict(r)
-                    for _, r in self._edge_df[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                    ].iterrows()
-                }
-            else:
-                return {
-                    (
-                        r[self._edge_df_source_column]
-                        if r[self._edge_df_source_column] != u
-                        else r[self._edge_df_target_column]
-                    ): self._edge_as_dict(r)
-                    for _, r in self._edge_df[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                        | (self._edge_df[self._edge_df_target_column] == u)
-                    ].iterrows()
-                }
-
-        if self._directed:
-            return iter(
-                [
-                    row[self._edge_df_target_column]
-                    for _, row in self._edge_df[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                    ].iterrows()
-                ]
-            )
-        else:
-            return iter(
-                [
-                    (
-                        row[self._edge_df_source_column]
-                        if row[self._edge_df_source_column] != u
-                        else row[self._edge_df_target_column]
-                    )
-                    for _, row in self._edge_df[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                        | (self._edge_df[self._edge_df_target_column] == u)
-                    ].iterrows()
-                ]
-            )
-
-    def _edge_as_dict(self, row):
-        """
-        Convert an edge row to a dictionary.
-
-        Arguments:
-            row (pandas.Series): The edge row
-
-        Returns:
-            dict: The edge metadata
-
-        """
-        r = row.to_dict()
-        r.pop(self._edge_df_source_column)
-        r.pop(self._edge_df_target_column)
-        return r
+        """Return downstream neighbors, optionally mapped to edge metadata."""
+        return self._adjacent_nodes(u, include_metadata, incoming=False)
 
     def get_node_predecessors(self, u: Hashable, include_metadata: bool = False):
-        """
-        Get a generator of all upstream nodes from this node.
+        """Return upstream neighbors, optionally mapped to edge metadata."""
+        return self._adjacent_nodes(u, include_metadata, incoming=True)
 
-        Arguments:
-            u (Hashable): The source node ID
+    def _adjacent_nodes(self, u, include_metadata, *, incoming):
+        source = self._edge_df_source_column
+        target = self._edge_df_target_column
+        if incoming:
+            source, target = target, source
 
-        Returns:
-            Generator
+        mask = self._edge_df[source] == u
+        if not self._directed:
+            mask |= self._edge_df[target] == u
+        elif not include_metadata:
+            return iter(self._edge_df.loc[mask, target])
 
-        """
+        edges = self._edge_df[mask]
+        if self._directed:
+            neighbors = iter(edges[target])
+        else:
+            neighbors = (
+                b if a == u else a for a, b in zip(edges[source], edges[target])
+            )
 
         if include_metadata:
-            if self._directed:
-                return {
-                    (
-                        r[self._edge_df_target_column]
-                        if r[self._edge_df_source_column] == u
-                        else r[self._edge_df_source_column]
-                    ): self._edge_as_dict(r)
-                    for _, r in self._edge_df[
-                        (self._edge_df[self._edge_df_target_column] == u)
-                    ].iterrows()
-                }
-            else:
-                return {
-                    (
-                        r[self._edge_df_target_column]
-                        if r[self._edge_df_target_column] != u
-                        else r[self._edge_df_source_column]
-                    ): self._edge_as_dict(r)
-                    for _, r in self._edge_df[
-                        (self._edge_df[self._edge_df_target_column] == u)
-                        | (self._edge_df[self._edge_df_source_column] == u)
-                    ].iterrows()
-                }
-
-        if self._directed:
-            return iter(
-                [
-                    row[self._edge_df_source_column]
-                    for _, row in self._edge_df[
-                        (self._edge_df[self._edge_df_target_column] == u)
-                    ].iterrows()
-                ]
-            )
-        else:
-            return iter(
-                [
-                    (
-                        row[self._edge_df_target_column]
-                        if row[self._edge_df_source_column] == u
-                        else row[self._edge_df_source_column]
-                    )
-                    for _, row in self._edge_df[
-                        (self._edge_df[self._edge_df_target_column] == u)
-                        | (self._edge_df[self._edge_df_source_column] == u)
-                    ].iterrows()
-                ]
-            )
+            return dict(zip(neighbors, self._edge_records(edges)))
+        return neighbors
 
     def get_node_count(self) -> int:
         """
@@ -474,17 +363,7 @@ class DataFrameBackend(Backend):
         """
         if self._node_df is not None:
             return len(self._node_df)
-        return len(
-            pd.unique(
-                pd.concat(
-                    [
-                        self._edge_df[self._edge_df_source_column],
-                        self._edge_df[self._edge_df_target_column],
-                    ],
-                    ignore_index=True,
-                )
-            )
-        )
+        return len(self._edge_node_ids())
 
     def get_edge_count(self) -> int:
         """
