@@ -100,6 +100,8 @@ class NetworkitBackend(Backend):
         """
         return self._directed
 
+    _local_nodes = True
+
     def add_node(self, node_name: Hashable, metadata: dict):
         """
         Add a new node to the graph.

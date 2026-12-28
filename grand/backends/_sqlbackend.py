@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from functools import cached_property
 from threading import RLock
 from typing import Hashable, Generator
@@ -306,6 +306,35 @@ class SQLBackend(Backend):
                     },
                 )
         return node_name
+
+    def _add_anonymous_nodes(self, count):
+        if count > 0:
+            with self._mutation():
+                return super()._add_anonymous_nodes(count)
+
+    def _try_create_node(self, node: int) -> bool:
+        # Let the primary key decide, even if a competing insert arrives
+        # between probes. Keep a collision from aborting the caller's transaction.
+        statement = self._node_table.insert()
+        if self._engine.dialect.name == "sqlite":
+            # ABORT rolls back just this statement, even on a legacy table
+            # declared with ON CONFLICT REPLACE. No per-node savepoint needed.
+            statement = statement.prefix_with("OR ABORT")
+            savepoint = nullcontext()
+        else:
+            savepoint = self._connection.begin_nested()
+        try:
+            with savepoint:
+                result = self._connection.execute(
+                    statement, {self._primary_key: str(node), "_metadata": {}}
+                )
+                if result.rowcount != 1:
+                    raise RuntimeError("Could not confirm insertion of a new node")
+        except sqlalchemy.exc.IntegrityError:
+            if self.has_node(node):
+                return False
+            raise
+        return True
 
     @cached_property
     def _insert_or_ignore_node(self):

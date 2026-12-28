@@ -308,6 +308,61 @@ def dynamodb(monkeypatch):
         yield DynamoDBBackend(dynamodb_url=None, primary_key="key")
 
 
+def test_anonymous_inserts_survive_a_race_and_stale_reads(dynamodb, monkeypatch):
+    graph = Graph(InMemoryCachedBackend(dynamodb))
+    dynamodb.add_node("1", {"keep": "old"})
+    monkeypatch.setattr(dynamodb._node_table, "scan", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(
+        dynamodb._client, "describe_table", Mock(side_effect=AssertionError)
+    )
+    monkeypatch.setattr(dynamodb, "has_node", Mock(return_value=False))
+    put = dynamodb._node_table.put_item
+
+    def race(**kwargs):
+        if kwargs["Item"]["key"] == "0":
+            dynamodb.add_node("0", {"keep": "racing"})
+        return put(**kwargs)
+
+    writes = Mock(side_effect=race)
+    monkeypatch.setattr(dynamodb._node_table, "put_item", writes)
+    assert graph.networkit.addNode() == 2
+    assert graph.igraph.add_vertices(2) is None
+    assert graph.networkit.addNodes(3) == 7
+    assert writes.call_count == 8
+    assert dynamodb.get_node_by_id(0) == {"keep": "racing"}
+    assert dynamodb.get_node_by_id(1) == {"keep": "old"}
+    for node in range(2, 8):
+        assert dynamodb.get_node_by_id(node) == {}
+
+
+def test_anonymous_inserts_propagate_service_failure(dynamodb, monkeypatch):
+    error = RuntimeError("write failed")
+    put = Mock(side_effect=error)
+    monkeypatch.setattr(dynamodb._node_table, "put_item", put)
+    with pytest.raises(RuntimeError, match="write failed"):
+        Graph(dynamodb).networkit.addNode()
+    put.assert_called_once()
+
+
+def test_default_estimate_and_explicit_paginated_node_count(backend):
+    backend._node_table_name = "nodes"
+    backend._client = Mock()
+    backend._client.describe_table.return_value = {"Table": {"ItemCount": 0}}
+    backend._node_table.scan.side_effect = [
+        {"Count": 3, "LastEvaluatedKey": {"ID": "x"}},
+        {"Count": 1},
+        {"Count": 5},
+    ]
+    cached = InMemoryCachedBackend(backend)
+    assert Graph(cached).networkit.numberOfNodes() == 0
+    backend._node_table.scan.assert_not_called()
+    assert cached.get_node_count(exact=True) == 4
+    assert cached.get_node_count(exact=True) == 5
+    first, second, third = backend._node_table.scan.call_args_list
+    assert first.kwargs == third.kwargs == {"Select": "COUNT", "ConsistentRead": True}
+    assert second.kwargs == {**first.kwargs, "ExclusiveStartKey": {"ID": "x"}}
+
+
 def test_add_edge_updates_legacy_dynamodb_item_in_place(dynamodb):
     old = {"key": "__A__B", "Source": "A", "Target": "B", "old": True}
     dynamodb._edge_table.put_item(Item=old)

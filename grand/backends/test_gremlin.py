@@ -10,6 +10,7 @@ from gremlin_python.process.strategies import PartitionStrategy, SubgraphStrateg
 from gremlin_python.process.traversal import Traverser  # noqa: E402
 
 from ._gremlin import GRAPH_ID, GremlinBackend  # noqa: E402
+from .. import Graph  # noqa: E402
 
 
 class RecordingTraversal:
@@ -101,6 +102,16 @@ def gremlin():
     remote = Mock()
     remote.submit.side_effect = lambda bytecode: RemoteTraversal(iter(()))
     return traversal().with_remote(remote), remote
+
+
+def test_anonymous_allocation_requires_unique_ids(gremlin):
+    source, remote = gremlin
+    graph = Graph(GremlinBackend(source))
+    with pytest.raises(NotImplementedError, match="explicit ID"):
+        graph.networkit.addNodes(2)
+    with pytest.raises(NotImplementedError, match="explicit ID"):
+        graph.igraph.add_vertices(1)
+    remote.submit.assert_not_called()
 
 
 def test_teardown_requires_confirmation_and_graph_id(gremlin):
