@@ -12,8 +12,32 @@ from ._edge_identity import edge_identity
 _DEFAULT_DYNAMODB_URL = "http://localhost:4566"
 _EDGE_SOURCE_INDEX = "grand_Source"
 _EDGE_TARGET_INDEX = "grand_Target"
-# BatchGetItem allows 100 keys. Each row can have two nodes and two edge IDs.
-_INGEST_BATCH_SIZE = 25
+# Both BatchGetItem and TransactWriteItems accept up to 100 items.
+_ITEM_LIMIT = 100
+
+
+def _ingest_batches(edgelist, source, target):
+    """Budget one key per distinct edge and one per previously unseen endpoint."""
+    seen = set()
+    nodes = set()
+    edges = {}
+    fields = [c for c in edgelist.columns if c not in (source, target)]
+    for start in range(0, len(edgelist), _ITEM_LIMIT):
+        batch = edgelist.iloc[start : start + _ITEM_LIMIT]
+        for row in batch.to_dict("records"):
+            pair = str(row[source]), str(row[target])
+            new_nodes = set(pair) - seen
+            size = len(edges) + len(nodes) + len(new_nodes) + int(pair not in edges)
+            if size > _ITEM_LIMIT:
+                yield nodes, edges
+                nodes = set()
+                edges = {}
+            seen.update(new_nodes)
+            nodes.update(new_nodes)
+            # A transaction can touch each item only once. Last row wins.
+            edges[pair] = {key: row[key] for key in fields}
+    if edges:
+        yield nodes, edges
 
 
 def _set_attributes(attributes: dict) -> dict:
@@ -573,6 +597,8 @@ class DynamoDBBackend(Backend):
 
     def _batch_get_items(self, requests):
         """A partial response must not be mistaken for missing nodes or edges."""
+        if not requests:
+            return
         for attempt in range(6):
             if attempt:
                 time.sleep(0.05 * 2 ** (attempt - 1))
@@ -583,44 +609,88 @@ class DynamoDBBackend(Backend):
                 return
         raise RuntimeError("DynamoDB did not return all requested graph keys")
 
+    def _key_request(self, keys, *fields):
+        """Read only the primary key and any requested endpoint fields."""
+        pk = self._primary_key
+        names = {f"#k{i}": field for i, field in enumerate((pk, *fields))}
+        return {
+            "Keys": [{pk: key} for key in keys],
+            "ConsistentRead": True,
+            "ProjectionExpression": ", ".join(names),
+            "ExpressionAttributeNames": names,
+        }
+
     def _batch_keys(self, nodes, edges):
         """Find missing nodes and resolve legacy edge IDs without reading metadata."""
         pk = self._primary_key
         source, target = self._edge_source_key, self._edge_target_key
         ids = {pair: edge_identity(*pair) for pair in edges}
+        # A transaction can update or create an edge without reading it.
+        # Only a matching legacy ID could change which key to write.
         legacy = {(u, v): f"__{u}__{v}" for u, v in edges}
         # A legacy key longer than DynamoDB's partition key limit cannot exist.
-        keys = set(ids.values())
-        keys.update(key for key in legacy.values() if len(key.encode()) <= 2048)
-        requests = {
-            self._edge_table_name: {
-                "Keys": [{pk: key} for key in keys],
-                "ConsistentRead": True,
-                "ProjectionExpression": "#id, #src, #dst",
-                "ExpressionAttributeNames": {"#id": pk, "#src": source, "#dst": target},
-            }
-        }
+        keys = {key for key in legacy.values() if len(key.encode()) <= 2048}
+        requests = {}
+        if keys:
+            requests[self._edge_table_name] = self._key_request(keys, source, target)
         if nodes:
-            requests[self._node_table_name] = {
-                "Keys": [{pk: node} for node in nodes],
-                "ConsistentRead": True,
-                "ProjectionExpression": "#id",
-                "ExpressionAttributeNames": {"#id": pk},
-            }
+            requests[self._node_table_name] = self._key_request(nodes)
 
         missing = set(nodes)
-        stored = {}
+        matches = {}
         for items in self._batch_get_items(requests):
             for item in items.get(self._node_table_name, []):
                 missing.discard(item[pk])
             for item in items.get(self._edge_table_name, []):
-                stored[item[pk]] = (str(item[source]), str(item[target]))
+                # A__B -> C and A -> B__C have the same legacy ID.
+                pair = str(item[source]), str(item[target])
+                if legacy.get(pair) == item[pk]:
+                    matches[ids[pair]] = pair
 
-        for pair, key in legacy.items():
-            # A__B -> C and A -> B__C have the same legacy ID.
-            if ids[pair] not in stored and stored.get(key) == pair:
-                ids[pair] = key
+        # Prefer the current ID if both formats exist, as in _edge_item.
+        if matches:
+            requests = {self._edge_table_name: self._key_request(matches)}
+            for items in self._batch_get_items(requests):
+                for item in items.get(self._edge_table_name, []):
+                    del matches[item[pk]]
+            for pair in matches.values():
+                ids[pair] = legacy[pair]
         return missing, ids
+
+    def _write_batch(self, missing, edges, ids):
+        # Guard against a concurrent node creation between the read and write.
+        writes = [
+            {"Put": {"TableName": self._node_table_name, **self._new_node(node)}}
+            for node in missing
+        ]
+        writes.extend(
+            {
+                "Update": {
+                    "TableName": self._edge_table_name,
+                    **self._edge_update(u, v, attributes, ids[u, v]),
+                }
+            }
+            for (u, v), attributes in edges.items()
+        )
+        client = self._resource.meta.client
+        try:
+            client.transact_write_items(TransactItems=writes)
+        except client.exceptions.ClientError as exc:
+            # The 4 MB transaction limit includes existing attributes, whose
+            # sizes we don't know. Split only a rejected, oversized transaction.
+            error = exc.response["Error"]
+            if (
+                len(edges) < 2
+                or error["Code"] != "ValidationException"
+                or "transaction payload size" not in error.get("Message", "").lower()
+            ):
+                raise
+            pairs = list(edges.items())
+            mid = len(pairs) // 2
+            left = dict(pairs[:mid])
+            endpoints = {node for pair in left for node in pair}
+            self._write_batch(missing & endpoints, left, ids)
+            self._write_batch(missing - endpoints, dict(pairs[mid:]), ids)
 
     def ingest_from_edgelist_dataframe(
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
@@ -632,42 +702,14 @@ class DynamoDBBackend(Backend):
         `edge_count` includes all input rows.
         """
         tic = time.time()
-        nodes = set()
-        fields = [
-            c for c in edgelist.columns if c not in (source_column, target_column)
-        ]
-        for start in range(0, len(edgelist), _INGEST_BATCH_SIZE):
-            batch = edgelist.iloc[start : start + _INGEST_BATCH_SIZE]
-            # DynamoDB permits only one operation per item in a transaction.
-            # For repeated edges the last row supplies the new values.
-            edges = {
-                (str(row[source_column]), str(row[target_column])): {
-                    key: row[key] for key in fields
-                }
-                for row in batch.to_dict("records")
-            }
-
-            endpoints = {node for pair in edges for node in pair}
-            missing, ids = self._batch_keys(endpoints - nodes, edges)
-            # Guard against a concurrent node creation between the read and write.
-            writes = [
-                {"Put": {"TableName": self._node_table_name, **self._new_node(node)}}
-                for node in missing
-            ]
-            writes.extend(
-                {
-                    "Update": {
-                        "TableName": self._edge_table_name,
-                        **self._edge_update(u, v, attributes, ids[u, v]),
-                    }
-                }
-                for (u, v), attributes in edges.items()
-            )
-            self._resource.meta.client.transact_write_items(TransactItems=writes)
-            nodes.update(endpoints)
+        node_count = 0
+        for nodes, edges in _ingest_batches(edgelist, source_column, target_column):
+            missing, ids = self._batch_keys(nodes, edges)
+            self._write_batch(missing, edges, ids)
+            node_count += len(nodes)
 
         return {
-            "node_count": len(nodes),
+            "node_count": node_count,
             "node_duration": 0,  # Included in the edge transactions.
             "edge_count": len(edgelist),
             "edge_duration": time.time() - tic,

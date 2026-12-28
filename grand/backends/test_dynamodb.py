@@ -312,6 +312,64 @@ def test_ingest_checks_endpoints_before_updating_a_legacy_id(dynamodb):
     assert dynamodb.get_edge_by_id("a", "b__c") == {"kind": "second"}
 
 
+def test_ingest_prefers_current_id_when_both_formats_exist(dynamodb):
+    dynamodb.add_edge("u", "v", {"weight": 1})
+    old = {"key": "__u__v", "Source": "u", "Target": "v", "weight": 2}
+    dynamodb._edge_table.put_item(Item=old)
+    edges = pd.DataFrame({"src": ["u"], "dst": ["v"], "kind": ["new"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert dynamodb.get_edge_by_id("u", "v") == {"weight": 1, "kind": "new"}
+    assert dynamodb._edge_table.get_item(Key={"key": "__u__v"})["Item"] == old
+
+
+def test_ingest_batches_by_distinct_keys(dynamodb, monkeypatch):
+    read = Mock(wraps=dynamodb._resource.batch_get_item)
+    monkeypatch.setattr(dynamodb._resource, "batch_get_item", read)
+    client = dynamodb._resource.meta.client
+    write = Mock(wraps=client.transact_write_items)
+    monkeypatch.setattr(client, "transact_write_items", write)
+
+    # 50 nodes and 50 edges fit in one transaction. Repeat an edge at
+    # capacity and again after crossing the boundary.
+    targets = [*range(50), 0, 50, 0]
+    edges = pd.DataFrame({"src": 0, "dst": targets, "weight": range(len(targets))})
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+
+    assert result["node_count"] == 51
+    assert result["edge_count"] == len(targets)
+    assert dynamodb.get_edge_by_id("0", "0") == {"weight": len(targets) - 1}
+    assert [len(c.kwargs["TransactItems"]) for c in write.call_args_list] == [100, 3]
+    assert [
+        sum(len(r["Keys"]) for r in c.kwargs["RequestItems"].values())
+        for c in read.call_args_list
+    ] == [100, 3]
+
+
+def test_ingest_splits_oversized_transactions(dynamodb, monkeypatch):
+    client = dynamodb._resource.meta.client
+    write = client.transact_write_items
+
+    def reject_large_batch(TransactItems):
+        if len(TransactItems) > 3:
+            raise client.exceptions.ClientError(
+                {
+                    "Error": {
+                        "Code": "ValidationException",
+                        "Message": "Transaction payload size cannot exceed 4MB.",
+                    }
+                },
+                "TransactWriteItems",
+            )
+        return write(TransactItems=TransactItems)
+
+    monkeypatch.setattr(client, "transact_write_items", reject_large_batch)
+    edges = pd.DataFrame({"src": ["a", "a", "b"], "dst": ["b", "c", "d"]})
+    dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert set(dynamodb.all_nodes_as_iterable()) == {"a", "b", "c", "d"}
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b"), ("a", "c"), ("b", "d")}
+
+
 def test_ingest_retries_unprocessed_keys(dynamodb, monkeypatch):
     dynamodb.add_node("u", {"type": "cell"})
     read = dynamodb._resource.batch_get_item
