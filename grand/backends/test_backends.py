@@ -1,4 +1,5 @@
 from contextlib import nullcontext
+from numbers import Integral
 
 import pytest
 import os
@@ -561,6 +562,58 @@ def test_sql_ingest_performance():
 
 
 class TestDataFrameBackend:
+    @pytest.mark.parametrize("directed", [True, False])
+    @pytest.mark.parametrize(
+        "dtype, start", [("int64", 2**54), ("uint64", 2**63 + 1)]
+    )
+    def test_large_node_ids_with_float_weights(self, directed, dtype, start):
+        u, v, w = start, start + 1, start + 2
+        edges = pd.DataFrame(
+            {
+                "to": pd.Series([v, w], dtype=dtype),
+                "weight": [0.25, 0.5],
+                "from": pd.Series([u, v], dtype=dtype),
+            }
+        )
+        backend = DataFrameBackend(directed=directed)
+        backend.ingest_from_edgelist_dataframe(edges, "from", "to")
+        graph = Graph(backend=backend)
+
+        # A rounded NumPy float can still compare equal to the original int.
+        for include_metadata in (False, True):
+            rows = list(backend.all_edges_as_iterable(include_metadata))
+            assert all(isinstance(n, Integral) for row in rows for n in row[:2])
+            assert [row[:2] for row in rows] == [(u, v), (v, w)]
+            if include_metadata:
+                assert [data["weight"] for _, _, data in rows] == [0.25, 0.5]
+
+        assert backend.get_edge_by_id(u, v) == {"weight": 0.25}
+        incoming = {u: {"weight": 0.25}}
+        outgoing = {w: {"weight": 0.5}}
+        if not directed:
+            incoming = outgoing = {**incoming, **outgoing}
+
+        assert set(backend.get_node_neighbors(v)) == set(outgoing)
+        assert set(backend.get_node_predecessors(v)) == set(incoming)
+        assert backend.get_node_neighbors(v, include_metadata=True) == outgoing
+        assert backend.get_node_predecessors(v, include_metadata=True) == incoming
+        assert graph.nx.has_edge(u, v)
+        assert not graph.nx.has_edge(u, u)
+        assert nx.shortest_path(graph.nx, u, w) == [u, v, w]
+
+    def test_large_node_ids_with_mixed_integer_columns(self):
+        u, v = 2**54, 2**54 + 1
+        edges = pd.DataFrame(
+            {
+                "Source": pd.Series([u], dtype="int64"),
+                "Target": pd.Series([v], dtype="uint64"),
+            }
+        )
+        backend = DataFrameBackend(edge_df=edges)
+
+        assert backend.get_node_count() == 2
+        assert backend.all_nodes_as_iterable() == [u, v]
+
     def test_can_create_empty(self):
         b = DataFrameBackend()
         assert b.get_edge_count() == 0
