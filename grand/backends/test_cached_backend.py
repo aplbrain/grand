@@ -1,4 +1,7 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
 from .backend import InMemoryCachedBackend
 from ._networkx import NetworkXBackend
@@ -143,6 +146,26 @@ def test_lazy_additions_see_earlier_writes():
 
     cached.add_nodes_from(nodes())
     assert list(cached.all_nodes_as_iterable()) == [0, 1, 2]
+
+
+def test_a_read_started_before_a_write_cannot_repopulate_the_cache():
+    started, resume = Event(), Event()
+
+    class SlowRead(NetworkXBackend):
+        def get_node_count(self):
+            count = super().get_node_count()
+            started.set()
+            assert resume.wait(5)
+            return count
+
+    cached = InMemoryCachedBackend(SlowRead())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        previous = pool.submit(cached.get_node_count)
+        assert started.wait(5)
+        cached.add_node("a", {})
+        resume.set()
+        assert previous.result() == 0
+    assert cached.get_node_count() == 1
 
 
 @pytest.mark.parametrize("use_proxy", [True, False])

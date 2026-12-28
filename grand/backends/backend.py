@@ -588,18 +588,22 @@ class InMemoryCachedBackend(CachedBackend):
             revision = (
                 self._cache_revision if self._dirty_cache_on_write else self._generation
             )
-            if args or kwargs:
-                values = args + tuple(kwargs[k] for k in sorted(kwargs))
-                if any(isinstance(v, Iterator) for v in values):
+            values = args
+            if kwargs:
+                values += tuple(kwargs[k] for k in sorted(kwargs))
+            for value in values:
+                if type(value) is str or value is None:
+                    continue
+                if isinstance(value, Iterator):
                     return snapshot(None, *args, **kwargs)
                 try:
-                    hash(values)
+                    hash(value)
                 except TypeError:
                     return snapshot(None, *args, **kwargs)
                 if self._stores_ids_as_text:
                     # SQL and DynamoDB distinguish Python-equal IDs such as
                     # 1 and 1.0, or even 0.0 and -0.0.
-                    revision = (revision, tuple(map(str, values)))
+                    revision = (revision, str(value))
             return deepcopy(cached(revision, *args, **kwargs))
 
         wrapped.cache_clear = cached.cache_clear
