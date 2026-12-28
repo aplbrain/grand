@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from typing import Collection, Hashable, Optional
 import time
+import warnings
 
 import pandas as pd
 import boto3
@@ -8,12 +9,18 @@ from boto3.dynamodb.conditions import Key
 from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 
 from .backend import Backend
+from ._dynamodb_indexes import (
+    GUIDE,
+    SOURCE_INDEX as _EDGE_SOURCE_INDEX,
+    TARGET_INDEX as _EDGE_TARGET_INDEX,
+    index_definition,
+    index_statuses,
+    upgrade_indexes,
+)
 from ._edge_identity import edge_identity
 
 
 _DEFAULT_DYNAMODB_URL = "http://localhost:4566"
-_EDGE_SOURCE_INDEX = "grand_Source"
-_EDGE_TARGET_INDEX = "grand_Target"
 # Both BatchGetItem and TransactWriteItems accept up to 100 items.
 _ITEM_LIMIT = 100
 _MAX_WORKERS = 8
@@ -81,16 +88,11 @@ def _set_attributes(attributes: dict) -> dict:
     }
 
 
-def _dynamo_table_exists(table_name: str, client: boto3.client):
-    """
-    Check to see if the DynamoDB table already exists.
-
-    Returns:
-        bool: Whether table exists
-
-    """
-    existing_tables = client.list_tables()["TableNames"]
-    return table_name in existing_tables
+def _describe_table(table_name, client):
+    try:
+        return client.describe_table(TableName=table_name)["Table"]
+    except client.exceptions.ResourceNotFoundException:
+        return None
 
 
 def _create_dynamo_table(
@@ -119,14 +121,8 @@ def _create_dynamo_table(
     }
     if index_keys:
         table_kwargs["GlobalSecondaryIndexes"] = [
-            {
-                "IndexName": index_name,
-                "KeySchema": [{"AttributeName": index_key, "KeyType": "HASH"}],
-                "Projection": {"ProjectionType": "ALL"},
-            }
-            for index_name, index_key in zip(
-                (_EDGE_SOURCE_INDEX, _EDGE_TARGET_INDEX), index_keys
-            )
+            index_definition(name, key)
+            for name, key in zip((_EDGE_SOURCE_INDEX, _EDGE_TARGET_INDEX), index_keys)
         ]
 
     return client.create_table(
@@ -185,7 +181,11 @@ class DynamoDBBackend(Backend):
             aws_secret_access_key=aws_secret_access_key,
         )
 
-        if not _dynamo_table_exists(self._node_table_name, self._client):
+        edge_schema = _describe_table(self._edge_table_name, self._client)
+        if edge_schema is not None:
+            self._check_edge_indexes(edge_schema)
+
+        if _describe_table(self._node_table_name, self._client) is None:
             node_creation_response = _create_dynamo_table(
                 self._node_table_name, self._primary_key, self._resource
             )
@@ -195,7 +195,7 @@ class DynamoDBBackend(Backend):
                     TableName=self._node_table_name
                 )
 
-        if not _dynamo_table_exists(self._edge_table_name, self._client):
+        if edge_schema is None:
             edge_creation_response = _create_dynamo_table(
                 self._edge_table_name,
                 self._primary_key,
@@ -210,6 +210,40 @@ class DynamoDBBackend(Backend):
 
         self._node_table = self._resource.Table(self._node_table_name)
         self._edge_table = self._resource.Table(self._edge_table_name)
+
+    def _check_edge_indexes(self, table):
+        statuses = index_statuses(table, self._primary_key)
+        unavailable = {k: v for k, v in statuses.items() if v != "ACTIVE"}
+        if not unavailable:
+            return
+
+        details = ", ".join(f"{name} is {state}" for name, state in unavailable.items())
+        message = (
+            f"{self._edge_table_name}: {details}. Pause writers, run "
+            f"upgrade_edge_indexes() and reopen the graph. See {GUIDE}."
+        )
+        warnings.warn(message, RuntimeWarning, stacklevel=3)
+
+        # Keep independent operations (including repairs by primary key)
+        # available. Healthy graphs need no per-query schema checks.
+        query = self._query_edges
+
+        def checked_query(index_name, key, value):
+            if index_name in unavailable:
+                raise RuntimeError(message)
+            return query(index_name, key, value)
+
+        self._query_edges = checked_query
+
+    def upgrade_edge_indexes(self, *, timeout: float = 900) -> None:
+        """Scan all edge keys and build missing indexes on an on-demand table.
+
+        Pause writers first. This explicit operation incurs read and index
+        costs. Wait up to `timeout` seconds for builds and reopen the graph
+        after success. A timeout does not cancel a build. It is safe to rerun.
+        See docs/DynamoDB-upgrades.md.
+        """
+        upgrade_indexes(self._client, self._edge_table_name, self._primary_key, timeout)
 
     def is_directed(self) -> bool:
         """
