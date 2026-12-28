@@ -119,6 +119,7 @@ class SQLBackend(Backend):
         self._lock = RLock()
         self._closed = False
         self._transaction_depth = 0
+        self._cache_revision = 0
         self._metadata = sqlalchemy.MetaData()
 
         # Create nodes table
@@ -214,7 +215,7 @@ class SQLBackend(Backend):
             next_id = self._next_anonymous_id
             try:
                 yield
-                self._connection.commit()
+                self._commit()
             except BaseException:
                 self._next_anonymous_id = next_id
                 self._connection.rollback()
@@ -231,7 +232,7 @@ class SQLBackend(Backend):
             try:
                 yield self
                 if outermost:
-                    self._connection.commit()
+                    self._commit()
             except BaseException:
                 if outermost:
                     self._next_anonymous_id = next_id
@@ -242,7 +243,7 @@ class SQLBackend(Backend):
 
     @property
     def _cache_reads(self):
-        return self._transaction_depth == 0
+        return not self._closed and self._transaction_depth == 0
 
     def _ensure_open(self):
         if self._closed:
@@ -1114,11 +1115,17 @@ class SQLBackend(Backend):
             "edge_duration": edge_toc,
         }
 
+    def _commit(self):
+        self._connection.commit()
+        # Also invalidate caches when callers write via the SQL backend itself
+        # (including the object yielded by transaction()).
+        self._cache_revision += 1
+
     def commit(self):
         with self._lock:
             self._ensure_open()
             if self._connection.in_transaction():
-                self._connection.commit()
+                self._commit()
 
     def close(self):
         with self._lock:

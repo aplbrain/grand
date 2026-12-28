@@ -1,4 +1,7 @@
 import time
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+
 import pytest
 from .backend import InMemoryCachedBackend
 from ._networkx import NetworkXBackend
@@ -104,9 +107,12 @@ def test_cached_mutable_values_are_isolated_from_callers():
     assert cached.get_edge_by_id("A", "B") == {"weight": {"value": 1}}
 
 
-def test_failed_writes_do_not_clear_cache():
+@pytest.mark.parametrize("insert_first", [False, True])
+def test_a_failed_write_may_have_changed_the_graph(insert_first):
     class FailingBackend(NetworkXBackend):
         def add_node(self, *args, **kwargs):
+            if insert_first:
+                super().add_node(*args, **kwargs)
             raise RuntimeError("write failed")
 
     vanilla = FailingBackend()
@@ -116,6 +122,144 @@ def test_failed_writes_do_not_clear_cache():
     with pytest.raises(RuntimeError, match="write failed"):
         cached.add_node("A", {})
 
-    assert cached.cache_info()["get_node_count"].hits == 0
-    cached.get_node_count()
-    assert cached.cache_info()["get_node_count"].hits == 1
+    assert cached.get_node_count() == int(insert_first)
+    assert cached.cache_info()["get_node_count"].misses == 1
+
+
+def test_failed_bulk_write_invalidates_counts_and_membership():
+    cached = InMemoryCachedBackend(NetworkXBackend())
+    assert cached.get_node_count() == cached.get_edge_count() == 0
+    assert not cached.has_edge("a", "b")
+    with pytest.raises(ValueError):
+        cached.add_edges_from([("a", "b", {}), ("b", "c")])
+    assert cached.has_edge("a", "b")
+    assert cached.get_node_count() == 2
+    assert cached.get_edge_count() == 1
+
+
+def test_lazy_additions_see_earlier_writes():
+    cached = InMemoryCachedBackend(NetworkXBackend())
+
+    def nodes():
+        for _ in range(3):
+            yield cached.get_node_count(), {}
+
+    cached.add_nodes_from(nodes())
+    assert list(cached.all_nodes_as_iterable()) == [0, 1, 2]
+
+
+def test_a_read_started_before_a_write_cannot_repopulate_the_cache():
+    started, resume = Event(), Event()
+
+    class SlowRead(NetworkXBackend):
+        def get_node_count(self):
+            count = super().get_node_count()
+            started.set()
+            assert resume.wait(5)
+            return count
+
+    cached = InMemoryCachedBackend(SlowRead())
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        previous = pool.submit(cached.get_node_count)
+        assert started.wait(5)
+        cached.add_node("a", {})
+        resume.set()
+        assert previous.result() == 0
+    assert cached.get_node_count() == 1
+
+
+@pytest.mark.parametrize("use_proxy", [True, False])
+def test_transaction_commit_and_rollback(use_proxy):
+    with SQLBackend() as sql:
+        cached = InMemoryCachedBackend(sql)
+        target = cached if use_proxy else sql
+        assert cached.get_node_count() == 0
+        assert not cached.has_node("b")
+        with target.transaction() as tx:
+            tx.add_node("a", {})
+            assert cached.get_node_count() == 1
+            with cached.transaction():
+                cached.add_node("b", {})
+                assert cached.get_node_count() == 2
+                assert cached.has_node("b")
+        assert cached.get_node_count() == 2
+        assert cached.has_node("b")
+
+        with pytest.raises(RuntimeError, match="abort"):
+            with target.transaction() as tx:
+                tx.add_node("c", {})
+                assert cached.get_node_count() == 3
+                assert cached.has_node("c")
+                raise RuntimeError("abort")
+        assert cached.get_node_count() == 2
+        assert not cached.has_node("c")
+
+
+def test_direct_sql_writes_invalidate_all_caches_on_that_instance():
+    with SQLBackend() as sql:
+        first = InMemoryCachedBackend(sql)
+        second = InMemoryCachedBackend(sql)
+        assert not second.has_node("a")
+        first.add_node("a", {"version": 1})
+        assert second.has_node("a")
+        assert second.get_node_by_id("a") == {"version": 1}
+        with sql.transaction() as tx:
+            tx.add_node("a", {"version": 2})
+        assert second.get_node_by_id("a") == {"version": 2}
+
+
+def test_lifecycle_methods_always_reach_the_backend():
+    from sqlalchemy.exc import ResourceClosedError
+
+    sql = SQLBackend()
+    cached = InMemoryCachedBackend(sql)
+    assert cached.get_node_count() == 0
+    cached.commit()
+    assert cached.get_node_count() == 0
+    cached.commit()
+    assert not sql._connection.in_transaction()
+    assert cached.get_node_count() == 0
+    sql.close()
+    with pytest.raises(ResourceClosedError):
+        cached.get_node_count()
+    with pytest.raises(RuntimeError, match="closed"):
+        cached.commit()
+
+
+@pytest.mark.parametrize("cache_type", ["TTLCache", "LFUCache", "LRUCache"])
+def test_python_equal_ids_can_have_different_text_keys(cache_type):
+    with SQLBackend(directed=True) as sql:
+        cached = InMemoryCachedBackend(sql, cache_type=cache_type)
+        cached.add_node(1, {"type": "integer"})
+        cached.add_node(1.0, {"type": "float"})
+        cached.add_edge(1, 1.0, {"weight": 2})
+        cached.add_edge(1.0, 1, {"weight": 5})
+        cached.add_node(0.0, {})
+        assert cached.has_node(0.0)
+        assert not cached.has_node(-0.0)
+        assert cached.get_node_by_id(1) == {"type": "integer"}
+        assert cached.get_node_by_id(1.0) == {"type": "float"}
+        assert cached.get_edge_by_id(u=1, v=1.0) == {"weight": 2}
+        assert cached.get_edge_by_id(v=1, u=1.0) == {"weight": 5}
+        assert cached.in_degrees([1]) == sql.in_degrees([1])
+
+
+def test_only_known_reads_are_cached():
+    class AdditionalMethods(NetworkXBackend):
+        calls = 0
+
+        def advance(self):
+            self.calls += 1
+            return self.calls
+
+        def insert(self):
+            self.add_node("b", {})
+
+    cached = InMemoryCachedBackend(AdditionalMethods(), write_methods=["insert"])
+    assert cached.advance() == 1
+    assert cached.advance() == 2
+    assert cached.get_node_count() == 0
+    cached.add_node("a", {})
+    assert cached.get_node_count() == 1
+    cached.insert()
+    assert cached.get_node_count() == 2
