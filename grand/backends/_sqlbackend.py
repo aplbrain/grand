@@ -16,13 +16,6 @@ _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
 
 
-def _begin_sqlite_transaction_before_savepoint(conn, name):
-    # sqlite3 can defer BEGIN until the first write, even when SQLAlchemy is
-    # already in a transaction. Without BEGIN, RELEASE commits the changes.
-    if not conn.connection.driver_connection.in_transaction:
-        conn.exec_driver_sql("BEGIN")
-
-
 class _LockedConnection:
     def __init__(self, connection, lock):
         self._connection = connection
@@ -31,6 +24,18 @@ class _LockedConnection:
     def execute(self, *args, **kwargs):
         with self._lock:
             return self._connection.execute(*args, **kwargs)
+
+    def begin_nested(self):
+        conn = self._connection
+        if conn.dialect.name == "sqlite":
+            # Let SQLAlchemy start the transaction first. sqlite3 can still
+            # defer BEGIN until the first write, in which case releasing the
+            # first savepoint would commit the changes.
+            if not conn.in_transaction():
+                conn.begin()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN")
+        return conn.begin_nested()
 
     def __getattr__(self, name):
         return getattr(self._connection, name)
@@ -84,10 +89,6 @@ class SQLBackend(Backend):
 
         sqlalchemy_kwargs = sqlalchemy_kwargs or {}
         self._engine = sqlalchemy.create_engine(db_url, **sqlalchemy_kwargs)
-        if self._engine.dialect.name == "sqlite":
-            sqlalchemy.event.listen(
-                self._engine, "savepoint", _begin_sqlite_transaction_before_savepoint
-            )
         self._lock = RLock()
         self._connection = _LockedConnection(self._engine.connect(), self._lock)
         self._closed = False
