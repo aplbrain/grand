@@ -1,7 +1,10 @@
 from contextlib import contextmanager
+from functools import cached_property
 from threading import RLock
 from typing import Hashable, Generator
+import sys
 import time
+import warnings
 
 import pandas as pd
 import sqlalchemy
@@ -14,6 +17,18 @@ from ._edge_identity import edge_identity
 _DEFAULT_SQL_URL = "sqlite:///"
 _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
+_EDGE_LOOKUP_BATCH = 150  # Up to six parameters per undirected edge
+
+
+def _matches_sqlite_endpoint(stored, expected):
+    # SQLite bound NumPy integers as native-endian buffers in older graphs.
+    # Only compare against the exact, ordered v1 ID that selected this row.
+    if str(stored) == expected:
+        return True
+    if not isinstance(stored, bytes) or len(stored) not in (1, 2, 4, 8):
+        return False
+    number = int.from_bytes(stored, sys.byteorder, signed=expected.startswith("-"))
+    return str(number) == expected
 
 
 class _LockedConnection:
@@ -67,9 +82,9 @@ class SQLBackend(Backend):
 
         Arguments:
             node_table_name (str: "grand_Nodes"): The name to use for the node
-                table in DynamoDB.
+                table in SQL.
             edge_table_name (str: "grand_Edges"): The name to use for the edge
-                table in DynamoDB.
+                table in SQL.
             db_url (str: _DEFAULT_SQL_URL): The URL to use for the SQL db.
             primary_key (str: "ID"): The default primary key to use for the
                 tables. Note that this key cannot exist in your metadata dicts.
@@ -90,7 +105,6 @@ class SQLBackend(Backend):
         sqlalchemy_kwargs = sqlalchemy_kwargs or {}
         self._engine = sqlalchemy.create_engine(db_url, **sqlalchemy_kwargs)
         self._lock = RLock()
-        self._connection = _LockedConnection(self._engine.connect(), self._lock)
         self._closed = False
         self._transaction_depth = 0
         self._metadata = sqlalchemy.MetaData()
@@ -106,7 +120,6 @@ class SQLBackend(Backend):
             ),
             sqlalchemy.Column("_metadata", sqlalchemy.JSON),
         )
-        self._node_table.create(self._engine, checkfirst=True)
 
         source_column = sqlalchemy.Column(
             self._edge_source_key, sqlalchemy.String(_DEFAULT_SQL_STR_LEN)
@@ -129,14 +142,55 @@ class SQLBackend(Backend):
             source_column,
             target_column,
         )
-        self._edge_table.create(self._engine, checkfirst=True)
+        # Cover endpoint lookups on new tables without rebuilding old indexes.
+        Index("edge_source", source_column, target_column)
+        Index("edge_target", target_column)
 
-        # Create source and target index
-        sindex = Index("edge_source", source_column)
-        sindex.create(self._engine, checkfirst=True)
+        try:
+            with self._engine.begin() as connection:
+                self._check_schema(sqlalchemy.inspect(connection))
+                self._metadata.create_all(connection)
+            self._connection = _LockedConnection(self._engine.connect(), self._lock)
+        except BaseException:
+            self._engine.dispose()
+            raise
 
-        tindex = Index("edge_target", target_column)
-        tindex.create(self._engine, checkfirst=True)
+    def _check_schema(self, inspector):
+        """Check existing tables before creating anything. Never alter user data."""
+        for table in (self._edge_table, self._node_table):
+            if not inspector.has_table(table.name):
+                continue
+            keys = inspector.get_pk_constraint(table.name)["constrained_columns"]
+            if keys != [self._primary_key]:
+                raise ValueError(
+                    f"Restore {table.name}.{self._primary_key} as the sole primary "
+                    "key before opening this graph. Check for duplicate IDs first. "
+                    "See docs/SQL-upgrades.md."
+                )
+            if table is self._node_table:
+                continue
+            if self._engine.dialect.name != "sqlite":
+                columns = inspector.get_columns(table.name)
+                key = next(c for c in columns if c["name"] == self._primary_key)
+                width = getattr(key["type"], "length", None)
+                if width is not None and width < _EDGE_ID_STR_LEN:
+                    raise ValueError(
+                        f"{table.name}.{self._primary_key} holds {width} characters. "
+                        f"Widen it to at least VARCHAR({_EDGE_ID_STR_LEN}) before "
+                        "opening this graph. See docs/SQL-upgrades.md."
+                    )
+            indexed = {
+                index["column_names"][0]
+                for index in inspector.get_indexes(table.name)
+                if index["column_names"]
+            }
+            if not {self._edge_source_key, self._edge_target_key} <= indexed:
+                warnings.warn(
+                    f"{table.name} lacks an endpoint index. Edge lookups may "
+                    "scan the table. See docs/SQL-upgrades.md.",
+                    RuntimeWarning,
+                    stacklevel=3,
+                )
 
     @contextmanager
     def _mutation(self):
@@ -234,31 +288,29 @@ class SQLBackend(Backend):
                 )
         return node_name
 
-    def _insert_empty_node_if_missing(self, node_name: Hashable) -> None:
-        node_name = str(node_name)
-        insert_statement = self._node_table.insert()
-
-        # Use dialect-native "ignore duplicate key" behavior when available to
-        # avoid the extra existence query on every edge insertion.
+    @cached_property
+    def _insert_or_ignore_node(self):
         if self._engine.dialect.name == "sqlite":
-            self._connection.execute(
-                insert_statement.prefix_with("OR IGNORE"),
-                parameters={self._primary_key: node_name, "_metadata": {}},
-            )
-            return
-
+            return self._node_table.insert().prefix_with("OR IGNORE")
         if self._engine.dialect.name in {"mysql", "mariadb"}:
-            self._connection.execute(
-                insert_statement.prefix_with("IGNORE"),
-                parameters={self._primary_key: node_name, "_metadata": {}},
-            )
+            return self._node_table.insert().prefix_with("IGNORE")
+        return None
+
+    def _insert_missing_endpoints(self, nodes):
+        statement = self._insert_or_ignore_node
+        if statement is not None:
+            rows = [{self._primary_key: str(node), "_metadata": {}} for node in nodes]
+            if rows:
+                self._connection.execute(statement, rows)
             return
 
-        if not self.has_node(node_name):
-            self._connection.execute(
-                insert_statement,
-                parameters={self._primary_key: node_name, "_metadata": {}},
-            )
+        for node in nodes:
+            node = str(node)
+            if not self.has_node(node):
+                self._connection.execute(
+                    self._node_table.insert(),
+                    parameters={self._primary_key: node, "_metadata": {}},
+                )
 
     def add_nodes_from(self, nodes_for_adding, **attr):
         nodes = [
@@ -345,6 +397,11 @@ class SQLBackend(Backend):
 
         return results
 
+    @cached_property
+    def _node_lookup(self):
+        pk = self._node_table.c[self._primary_key]
+        return select(pk).where(pk == sqlalchemy.bindparam("node_id"))
+
     def has_node(self, u: Hashable) -> bool:
         """
         Return true if the node exists in the graph.
@@ -355,37 +412,172 @@ class SQLBackend(Backend):
         Returns:
             bool: True if the node exists
         """
-        return (
-            self._connection.execute(
-                select(self._node_table.c[self._primary_key]).where(
-                    self._node_table.c[self._primary_key] == str(u)
-                )
-            ).fetchone()
-            is not None
-        )
+        # Keep the shared connection locked until the cursor is consumed.
+        with self._lock:
+            result = self._connection.execute(self._node_lookup, {"node_id": str(u)})
+            return result.first() is not None
 
-    def _edge_row(self, u: Hashable, v: Hashable):
-        pairs = [(str(u), str(v))]
+    def _edge_pair(self, u, v):
+        u, v = str(u), str(v)
+        return (u, v) if self._directed or u <= v else (v, u)
+
+    @cached_property
+    def _single_edge_lookup(self):
+        # Reuse the statement, but always check both ID and endpoints. Another
+        # writer can add legacy rows even after we open an empty graph.
+        table = self._edge_table
+        pk = table.c[self._primary_key]
+        source = table.c[self._edge_source_key]
+        target = table.c[self._edge_target_key]
+        u, v = sqlalchemy.bindparam("u"), sqlalchemy.bindparam("v")
+        predicate = (pk == sqlalchemy.bindparam("forward_id")) | (
+            (source == u) & (target == v)
+        )
         if not self._directed:
-            pairs.append((str(v), str(u)))
-        for source, target in pairs:
-            row = self._connection.execute(
-                self._edge_table.select().where(
-                    self._edge_table.c[self._primary_key]
-                    == edge_identity(source, target)
+            predicate |= (pk == sqlalchemy.bindparam("reverse_id")) | (
+                (source == v) & (target == u)
+            )
+        return table.select().where(predicate)
+
+    def _existing_edges(self, pairs):
+        # Legacy IDs cannot be parsed unambiguously, and old DataFrame imports
+        # could format an ID differently from the stored endpoints.
+        table = self._edge_table
+        source = table.c[self._edge_source_key]
+        target = table.c[self._edge_target_key]
+        pk = table.c[self._primary_key]
+        if len(pairs) == 1:
+            u, v = next(iter(pairs))
+            keys = {"forward_id": edge_identity(u, v)}
+            by_id = {keys["forward_id"]: (u, v)}
+            if not self._directed:
+                keys["reverse_id"] = edge_identity(v, u)
+                by_id[keys["reverse_id"]] = (v, u)
+            rows = self._connection.execute(
+                self._single_edge_lookup, {"u": u, "v": v, **keys}
+            )
+        else:
+            orientations = set(pairs)
+            if not self._directed:
+                orientations.update((v, u) for u, v in pairs)
+            by_id = {edge_identity(u, v): (u, v) for u, v in orientations}
+            if self._engine.dialect.name in {
+                "sqlite",
+                "mysql",
+                "mariadb",
+                "postgresql",
+            }:
+                endpoints = sqlalchemy.tuple_(source, target).in_(orientations)
+            else:
+                endpoints = or_(
+                    *[(source == u) & (target == v) for u, v in orientations]
                 )
-            ).fetchone()
-            if row:
-                return row
-            row = self._connection.execute(
-                self._edge_table.select().where(
-                    self._edge_table.c[self._edge_source_key] == source,
-                    self._edge_table.c[self._edge_target_key] == target,
+            rows = self._connection.execute(
+                table.select().where(or_(pk.in_(by_id.keys()), endpoints))
+            )
+        existing = {}
+        for row in rows.mappings():
+            pair = self._edge_pair(row[source], row[target])
+            # A case-insensitive collation can return additional endpoint pairs.
+            if pair not in pairs and row[pk] not in by_id:
+                continue
+            if pair not in pairs or (
+                row[pk].startswith("v1_")
+                and row[pk] != edge_identity(row[source], row[target])
+            ):
+                expected = by_id.get(row[pk])
+                if (
+                    expected is None
+                    or self._engine.dialect.name != "sqlite"
+                    or not _matches_sqlite_endpoint(row[source], expected[0])
+                    or not _matches_sqlite_endpoint(row[target], expected[1])
+                ):
+                    raise ValueError(f"Edge ID {row[pk]!r} has conflicting endpoints")
+                pair = self._edge_pair(*expected)
+            if pair in existing:
+                raise ValueError(
+                    f"Multiple edges for {pair!r} in {table.name}. Reconcile IDs "
+                    f"{existing[pair][pk]!r} and {row[pk]!r} "
+                    "before using this edge. See docs/SQL-upgrades.md."
                 )
-            ).fetchone()
-            if row:
-                return row
-        return None
+            existing[pair] = row
+        return existing
+
+    @cached_property
+    def _edge_insert(self):
+        return self._edge_table.insert()
+
+    def _write_edges(self, edges, *, insert_only=False):
+        # Fold repeated inputs in order but keep the first stored orientation.
+        batch = {}
+        for u, v, metadata in edges:
+            pair = self._edge_pair(u, v)
+            if pair not in batch:
+                batch[pair] = {
+                    self._primary_key: edge_identity(u, v),
+                    self._edge_source_key: str(u),
+                    self._edge_target_key: str(v),
+                    "_metadata": {},
+                }
+            batch[pair]["_metadata"].update(metadata)
+
+        if not batch:
+            return batch
+        if insert_only:
+            self._apply_edges(batch, insert_only=True)
+        else:
+            # Keep bulk writes atomic and retry a competing insert against
+            # the winning row after rolling back the savepoint.
+            try:
+                with self._connection.begin_nested():
+                    self._apply_edges(batch)
+            except sqlalchemy.exc.IntegrityError:
+                with self._connection.begin_nested():
+                    self._apply_edges(batch)
+        return batch
+
+    def _apply_edges(self, batch, *, insert_only=False):
+        table = self._edge_table
+        pk = table.c[self._primary_key]
+        # Empty tables need no per-edge lookup during an initial import.
+        if (
+            len(batch) > 1
+            and self._connection.execute(select(pk).limit(1)).first() is None
+        ):
+            self._connection.execute(self._edge_insert, list(batch.values()))
+            return
+
+        # SQLAlchemy reserves column names for the SET clause.
+        id_param = "_existing_id"
+        while id_param in table.c:
+            id_param = "_" + id_param
+        pairs = list(batch)
+        for start in range(0, len(pairs), _EDGE_LOOKUP_BATCH):
+            chunk = pairs[start : start + _EDGE_LOOKUP_BATCH]
+            existing = self._existing_edges(set(chunk))
+            inserts = []
+            updates = []
+            for pair in chunk:
+                row = batch[pair]
+                stored = existing.get(pair)
+                if stored is not None:
+                    row[self._primary_key] = stored[pk]
+                if stored is None or insert_only:
+                    inserts.append(row)
+                else:
+                    updates.append(
+                        {
+                            id_param: stored[pk],
+                            "_metadata": {**stored["_metadata"], **row["_metadata"]},
+                        }
+                    )
+            if inserts:
+                self._connection.execute(self._edge_insert, inserts)
+            if updates:
+                self._connection.execute(
+                    table.update().where(pk == sqlalchemy.bindparam(id_param)),
+                    updates,
+                )
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
@@ -403,50 +595,13 @@ class SQLBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
-        pk = edge_identity(u, v)
-
         with self._mutation():
-            self._insert_empty_node_if_missing(u)
-            self._insert_empty_node_if_missing(v)
-
-            if self._transaction_depth:
-                self._connection.execute(
-                    self._edge_table.insert(),
-                    parameters={
-                        self._primary_key: pk,
-                        self._edge_source_key: u,
-                        self._edge_target_key: v,
-                        "_metadata": metadata,
-                    },
-                )
-                return pk
-
-            try:
-                with self._connection.begin_nested():
-                    self._connection.execute(
-                        self._edge_table.insert(),
-                        parameters={
-                            self._primary_key: pk,
-                            self._edge_source_key: u,
-                            self._edge_target_key: v,
-                            "_metadata": metadata,
-                        },
-                    )
-            except sqlalchemy.exc.IntegrityError:
-                existing = self._connection.execute(
-                    self._edge_table.select().where(
-                        self._edge_table.c[self._primary_key] == pk
-                    )
-                ).fetchone()
-                existing_metadata = {**existing._metadata, **metadata}
-                self._connection.execute(
-                    self._edge_table.update().where(
-                        self._edge_table.c[self._primary_key] == pk
-                    ),
-                    parameters={"_metadata": existing_metadata},
-                )
-
-        return pk
+            self._insert_missing_endpoints((u, v))
+            # Explicit transactions deliberately reject duplicate single inserts.
+            batch = self._write_edges(
+                [(u, v, metadata)], insert_only=bool(self._transaction_depth)
+            )
+            return batch[self._edge_pair(u, v)][self._primary_key]
 
     def add_edges_from(self, ebunch_to_add, **attr):
         edges = []
@@ -457,58 +612,12 @@ class SQLBackend(Backend):
                 metadata = {}
             else:
                 u, v, metadata = edge
-            metadata = {**attr, **metadata}
             endpoints.update((u, v))
-            edges.append(
-                {
-                    self._primary_key: edge_identity(u, v),
-                    self._edge_source_key: u,
-                    self._edge_target_key: v,
-                    "_metadata": metadata,
-                }
-            )
+            edges.append((u, v, {**attr, **metadata}))
 
         with self.transaction():
-            for node in endpoints:
-                self._insert_empty_node_if_missing(node)
-            if edges:
-                try:
-                    with self._connection.begin_nested():
-                        self._connection.execute(self._edge_table.insert(), edges)
-                except sqlalchemy.exc.IntegrityError:
-                    edge_ids = [row[self._primary_key] for row in edges]
-                    existing = {
-                        row[self._primary_key]: row["_metadata"]
-                        for row in self._connection.execute(
-                            select(
-                                self._edge_table.c[self._primary_key],
-                                self._edge_table.c["_metadata"],
-                            ).where(
-                                self._edge_table.c[self._primary_key].in_(edge_ids)
-                            )
-                        ).mappings()
-                    }
-                    new_edges = [
-                        row
-                        for row in edges
-                        if row[self._primary_key] not in existing
-                    ]
-                    if new_edges:
-                        self._connection.execute(self._edge_table.insert(), new_edges)
-                    for row in edges:
-                        edge_id = row[self._primary_key]
-                        if edge_id in existing:
-                            self._connection.execute(
-                                self._edge_table.update().where(
-                                    self._edge_table.c[self._primary_key] == edge_id
-                                ),
-                                parameters={
-                                    "_metadata": {
-                                        **existing[edge_id],
-                                        **row["_metadata"],
-                                    }
-                                },
-                            )
+            self._insert_missing_endpoints(endpoints)
+            self._write_edges(edges)
 
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Generator:
         """
@@ -567,9 +676,11 @@ class SQLBackend(Backend):
             dict: Metadata associated with this edge
 
         """
-        result = self._edge_row(u, v)
+        pair = self._edge_pair(u, v)
+        with self._lock:
+            result = self._existing_edges({pair}).get(pair)
         if result:
-            return result._metadata
+            return result["_metadata"]
         raise KeyError(f"Edge {u}-{v} not found.")
 
     def get_node_neighbors(
@@ -836,50 +947,8 @@ class SQLBackend(Backend):
             else [{} for _ in range(len(edgelist))]
         )
 
-        edge_rows = [
-            {
-                self._primary_key: edge_identity(source, target),
-                self._edge_source_key: source,
-                self._edge_target_key: target,
-                "_metadata": metadata,
-            }
-            for source, target, metadata in zip(sources, targets, edge_metadata)
-        ]
-        edge_ids = [row[self._primary_key] for row in edge_rows]
         with self.transaction():
-            try:
-                with self._connection.begin_nested():
-                    if edge_rows:
-                        self._connection.execute(self._edge_table.insert(), edge_rows)
-            except sqlalchemy.exc.IntegrityError:
-                existing = {
-                    row[self._primary_key]: row
-                    for row in self._connection.execute(
-                        self._edge_table.select().where(
-                            self._edge_table.c[self._primary_key].in_(edge_ids)
-                        )
-                    ).mappings()
-                }
-                new_edges = [
-                    row for row in edge_rows if row[self._primary_key] not in existing
-                ]
-                if new_edges:
-                    self._connection.execute(self._edge_table.insert(), new_edges)
-                for row in edge_rows:
-                    edge_id = row[self._primary_key]
-                    if edge_id in existing:
-                        existing_row = existing[edge_id]
-                        metadata = {
-                            **existing_row["_metadata"],
-                            **row["_metadata"],
-                        }
-                        self._connection.execute(
-                            self._edge_table.update().where(
-                                self._edge_table.c[self._primary_key]
-                                == edge_id
-                            ),
-                            parameters={"_metadata": metadata},
-                        )
+            self._write_edges(zip(sources, targets, edge_metadata))
             edge_toc = time.time() - edge_tic
             node_tic = time.time()
             nodes = pd.unique(
@@ -892,12 +961,9 @@ class SQLBackend(Backend):
                 {self._primary_key: str(node), "_metadata": {}} for node in nodes
             ]
             if node_rows:
-                insert = self._node_table.insert()
-                if self._engine.dialect.name == "sqlite":
-                    insert = insert.prefix_with("OR IGNORE")
-                elif self._engine.dialect.name in {"mysql", "mariadb"}:
-                    insert = insert.prefix_with("IGNORE")
-                else:
+                insert = self._insert_or_ignore_node
+                if insert is None:
+                    insert = self._node_table.insert()
                     existing_nodes = set(
                         self._connection.execute(
                             select(self._node_table.c[self._primary_key]).where(
@@ -914,7 +980,6 @@ class SQLBackend(Backend):
                     ]
                 if node_rows:
                     self._connection.execute(insert, node_rows)
-
 
         return {
             "node_count": len(nodes),
