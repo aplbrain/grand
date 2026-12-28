@@ -3,6 +3,8 @@ from contextlib import nullcontext
 import pandas as pd
 import pytest
 
+from grand import Graph
+
 from ._dataframe import DataFrameBackend
 from ._networkx import NetworkXBackend
 
@@ -61,6 +63,21 @@ def test_sql_bulk_edge_insertion():
     assert backend.get_node_count() == 501
     assert backend.get_edge_count() == 500
     backend.close()
+
+
+@pytest.fixture
+def sql_star():
+    if SQLBackend is None:
+        pytest.skip("SQL unavailable")
+    with SQLBackend(db_url="sqlite:///:memory:") as backend:
+        backend.add_edges_from(("hub", str(i), {"weight": 1}) for i in range(500))
+        yield Graph(backend=backend).nx
+
+
+def test_sql_networkx_edges_with_metadata(sql_star):
+    edges = list(sql_star.edges(data=True))
+    assert len(edges) == 500
+    assert sum(data["weight"] for _, _, data in edges) == 500
 
 
 def test_dataframe_incremental_edge_insertion():

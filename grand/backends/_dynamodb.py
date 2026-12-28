@@ -24,6 +24,7 @@ from ._node_id import TextKeyDict
 _DEFAULT_DYNAMODB_URL = "http://localhost:4566"
 # Both BatchGetItem and TransactWriteItems accept up to 100 items.
 _ITEM_LIMIT = 100
+_MAX_KEY_BYTES = 2048
 _MAX_WORKERS = 8
 
 
@@ -152,6 +153,7 @@ class DynamoDBBackend(Backend):
     """
 
     _stores_ids_as_text = True
+    _source_index_error = None
 
     def __init__(
         self,
@@ -240,6 +242,8 @@ class DynamoDBBackend(Backend):
             f"upgrade_edge_indexes() and reopen the graph. See {GUIDE}."
         )
         warnings.warn(message, RuntimeWarning, stacklevel=3)
+        if _EDGE_SOURCE_INDEX in unavailable:
+            self._source_index_error = message
 
         # Keep independent operations (including repairs by primary key)
         # available. Healthy graphs need no per-query schema checks.
@@ -424,15 +428,32 @@ class DynamoDBBackend(Backend):
             pair = _undirected_pair(u, v)
             _, items = self._undirected_keys((), [pair], include_metadata=True)
             return items.get(pair)
+
+        u, v = str(u), str(v)
+        current = edge_identity(u, v)
+        # A stale miss could update a shadowed legacy row or create a duplicate.
         item = self._edge_table.get_item(
-            Key={self._primary_key: edge_identity(u, v)}
+            Key={self._primary_key: current}, ConsistentRead=True
         ).get("Item")
-        if item is not None:
+        if item is None:
+            # Keep the upgrade guard on directed misses before creating nodes.
+            if self._source_index_error:
+                raise RuntimeError(self._source_index_error)
+            legacy = f"__{u}__{v}"
+            if len(legacy.encode()) > _MAX_KEY_BYTES:
+                return None
+            item = self._edge_table.get_item(
+                Key={self._primary_key: legacy}, ConsistentRead=True
+            ).get("Item")
+            if item is None:
+                return None
+
+        pair = str(item[self._edge_source_key]), str(item[self._edge_target_key])
+        if pair == (u, v):
             return item
-        for item in self._query_edges(_EDGE_SOURCE_INDEX, self._edge_source_key, u):
-            if item[self._edge_target_key] == str(v):
-                return item
-        return None
+        if item[self._primary_key] == current:
+            raise ValueError(f"Edge ID {current!r} has conflicting endpoints")
+        return None  # A__B -> C and A -> B__C share a legacy key.
 
     def _edge_update(self, u, v, metadata, existing):
         for key in (self._primary_key, self._edge_source_key, self._edge_target_key):
@@ -777,7 +798,9 @@ class DynamoDBBackend(Backend):
         ordered.update((v, u) for u, v in pairs)
         current = {edge_identity(u, v): _undirected_pair(u, v) for u, v in ordered}
         legacy = {f"__{u}__{v}" for u, v in ordered}
-        keys = list(current) + [key for key in legacy if len(key.encode()) <= 2048]
+        keys = list(current) + [
+            key for key in legacy if len(key.encode()) <= _MAX_KEY_BYTES
+        ]
         missing = set(nodes)
         items = []
         deserialize = TypeDeserializer().deserialize
@@ -818,7 +841,7 @@ class DynamoDBBackend(Backend):
         # Only a matching legacy ID could change which key to write.
         legacy = {(u, v): f"__{u}__{v}" for u, v in edges}
         # A legacy key longer than DynamoDB's partition key limit cannot exist.
-        keys = {key for key in legacy.values() if len(key.encode()) <= 2048}
+        keys = {key for key in legacy.values() if len(key.encode()) <= _MAX_KEY_BYTES}
         requests = {}
         if keys:
             requests[self._edge_table_name] = self._key_request(keys, source, target)
