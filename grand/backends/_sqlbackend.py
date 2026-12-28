@@ -16,6 +16,13 @@ _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
 
 
+def _begin_sqlite_transaction_before_savepoint(conn, name):
+    # sqlite3 can defer BEGIN until the first write, even when SQLAlchemy is
+    # already in a transaction. Without BEGIN, RELEASE commits the changes.
+    if not conn.connection.driver_connection.in_transaction:
+        conn.exec_driver_sql("BEGIN")
+
+
 class _LockedConnection:
     def __init__(self, connection, lock):
         self._connection = connection
@@ -77,6 +84,10 @@ class SQLBackend(Backend):
 
         sqlalchemy_kwargs = sqlalchemy_kwargs or {}
         self._engine = sqlalchemy.create_engine(db_url, **sqlalchemy_kwargs)
+        if self._engine.dialect.name == "sqlite":
+            sqlalchemy.event.listen(
+                self._engine, "savepoint", _begin_sqlite_transaction_before_savepoint
+            )
         self._lock = RLock()
         self._connection = _LockedConnection(self._engine.connect(), self._lock)
         self._closed = False
@@ -136,7 +147,7 @@ class SQLBackend(Backend):
             try:
                 yield
                 self._connection.commit()
-            except Exception:
+            except BaseException:
                 self._connection.rollback()
                 raise
 
@@ -151,7 +162,7 @@ class SQLBackend(Backend):
                 yield self
                 if outermost:
                     self._connection.commit()
-            except Exception:
+            except BaseException:
                 if outermost:
                     self._connection.rollback()
                 raise
