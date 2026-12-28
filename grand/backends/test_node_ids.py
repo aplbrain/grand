@@ -7,6 +7,7 @@ pytest.importorskip("sqlalchemy")
 
 from .. import Graph  # noqa: E402
 from ._edge_identity import edge_identity  # noqa: E402
+from ._node_id import TextKeyDict  # noqa: E402
 from ._sqlbackend import SQLBackend  # noqa: E402
 from .backend import InMemoryCachedBackend  # noqa: E402
 
@@ -109,6 +110,43 @@ def test_degree_requests_accept_integers(backend):
     assert backend.out_degrees([0, 2])[0] == 1
 
 
+@pytest.mark.parametrize("first", [12, np.int64(12), "12"])
+def test_repeated_numeric_edges_update_the_stored_edge(backend, first):
+    backend.add_edge(first, 13, {"a": 1})
+    backend.add_edge("12", np.int64(13), {"b": 2})
+    backend.add_edges_from([(12, "13", {"c": 3}), (np.int64(12), 13, {"d": 4})])
+    expected = {"a": 1, "b": 2, "c": 3, "d": 4}
+    if not backend.is_directed():
+        backend.add_edge(13, 12, {"e": 5})
+        backend.add_edges_from([(np.int64(13), "12", {"f": 6})])
+        expected.update(e=5, f=6)
+
+    assert backend.all_edges_as_iterable() == [("12", "13")]
+    assert backend.get_edge_by_id(12, 13) == expected
+    assert set(backend.all_nodes_as_iterable()) == {"12", "13"}
+
+
+@pytest.mark.parametrize("stored", [13, np.int64(13).tobytes()], ids=["int", "bytes"])
+def test_older_non_text_ids_can_still_be_looked_up(stored):
+    # An older table can have integer columns or np.int64 IDs stored as bytes.
+    with SQLBackend(directed=True, db_url="sqlite:///:memory:") as backend:
+        connection = backend._connection
+        connection.exec_driver_sql("DROP TABLE grand_Edges")
+        connection.exec_driver_sql(
+            "CREATE TABLE grand_Edges "
+            "(ID VARCHAR PRIMARY KEY, _metadata JSON, Source BLOB, Target BLOB)"
+        )
+        connection.exec_driver_sql(
+            "INSERT INTO grand_Edges VALUES (?, ?, ?, ?)",
+            (edge_identity(12, 13), '{"weight": 2}', "12", stored),
+        )
+        graph = Graph(backend=backend)
+
+        assert list(graph.nx[12]) == [stored]
+        assert stored in graph.nx[12]
+        assert graph.nx[12][stored] == graph.nx[12].get(stored) == {"weight": 2}
+
+
 def test_directed_degree_lists_are_keyed_by_text():
     with SQLBackend(directed=True, db_url="sqlite:///:memory:") as backend:
         backend.add_edges_from([(1, 2), (1.0, 3), (1.0, 4)])
@@ -180,3 +218,14 @@ def test_reimporting_old_float32_edges_updates_them(tmp_path, directed):
         assert set(backend.all_nodes_as_iterable()) == {"1.2", "2.2", source, target}
         assert backend.get_node_by_id("1.2") == {"kept": 1}
         assert_edges_resolve(backend)
+
+
+def test_text_key_dict_prefers_the_exact_key():
+    degrees = TextKeyDict({"1": 1, 1: 2, "2": 3})
+
+    assert degrees[1] == degrees.get(1) == 2
+    assert degrees["1"] == 1
+    assert degrees[2] == degrees.copy()[2] == 3
+    assert 3 not in degrees and degrees.get(3, 0) == 0
+    with pytest.raises(KeyError):
+        degrees[3]
