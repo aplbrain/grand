@@ -14,6 +14,8 @@
 pip install grand-graph
 ```
 
+If you have a SQL graph from 0.7 or 0.8, [check its keys and look for duplicate edges before upgrading](docs/SQL-upgrades.md).
+
 ## Example use-cases
 
 -   Write NetworkX commands to analyze true-serverless graph databases using DynamoDB\*
