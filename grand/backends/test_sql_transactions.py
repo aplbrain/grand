@@ -77,15 +77,17 @@ def test_transaction_context_rejects_duplicate_edges(tmp_path):
     backend.close()
 
 
-def test_transaction_context_rolls_back_grouped_mutations(tmp_path):
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_transaction_context_rolls_back_grouped_mutations(tmp_path, error):
     backend = SQLBackend(db_url=f"sqlite:///{tmp_path / 'graph.db'}")
 
-    with pytest.raises(RuntimeError, match="abort"):
+    with pytest.raises(error, match="abort"):
         with backend.transaction():
             backend.add_node("A", {})
-            raise RuntimeError("abort")
+            raise error("abort")
 
-    assert not backend.has_node("A")
+    backend.add_node("B", {})
+    assert list(backend.all_nodes_as_iterable()) == ["B"]
     backend.close()
 
 
@@ -133,18 +135,19 @@ def test_add_edges_from_rolls_back_entire_batch_on_failure(tmp_path):
     backend.close()
 
 
-def test_add_edge_rolls_back_created_nodes_when_edge_insert_fails(tmp_path):
+@pytest.mark.parametrize("error", [RuntimeError, KeyboardInterrupt])
+def test_add_edge_rolls_back_created_nodes_when_edge_insert_fails(tmp_path, error):
     backend = SQLBackend(db_url=f"sqlite:///{tmp_path / 'graph.db'}", directed=True)
     original_execute = backend._connection.execute
 
     def fail_edge_insert(statement, *args, **kwargs):
         if getattr(statement, "table", None) is backend._edge_table:
-            raise RuntimeError("edge insert failed")
+            raise error("edge insert failed")
         return original_execute(statement, *args, **kwargs)
 
     backend._connection.execute = fail_edge_insert
 
-    with pytest.raises(RuntimeError, match="edge insert failed"):
+    with pytest.raises(error, match="edge insert failed"):
         backend.add_edge("A", "B", {})
 
     backend._connection.execute = original_execute
@@ -240,16 +243,42 @@ def test_ingest_preserves_primary_key_schema(tmp_path):
     backend.close()
 
 
-def test_ingest_rolls_back_nodes_and_edges_on_failure(tmp_path):
+def test_ingest_rolls_back_with_outer_transaction(tmp_path):
+    db_url = f"sqlite:///{tmp_path / 'graph.db'}"
+    with SQLBackend(db_url=db_url) as backend:
+        backend.ingest_from_edgelist_dataframe(
+            pd.DataFrame({"source": ["A"], "target": ["B"], "weight": [1]}),
+            "source",
+            "target",
+        )
+        assert backend.get_edge_count() == 1
+
+        with pytest.raises(RuntimeError, match="abort"):
+            with backend.transaction():
+                backend.ingest_from_edgelist_dataframe(
+                    pd.DataFrame({"source": ["B"], "target": ["C"]}),
+                    "source",
+                    "target",
+                )
+                raise RuntimeError("abort")
+
+    with SQLBackend(db_url=db_url) as reopened:
+        assert set(reopened.all_nodes_as_iterable()) == {"A", "B"}
+        assert reopened.get_edge_count() == 1
+        assert reopened.get_edge_by_id("A", "B") == {"weight": 1}
+
+
+@pytest.mark.parametrize("table", ["_edge_table", "_node_table"])
+def test_ingest_rolls_back_nodes_and_edges_on_failure(tmp_path, table):
     backend = SQLBackend(db_url=f"sqlite:///{tmp_path / 'graph.db'}")
     original_execute = backend._connection.execute
 
-    def fail_edge_insert(statement, *args, **kwargs):
-        if getattr(statement, "table", None) is backend._edge_table:
+    def fail_insert(statement, *args, **kwargs):
+        if getattr(statement, "table", None) is getattr(backend, table):
             raise RuntimeError("ingest failed")
         return original_execute(statement, *args, **kwargs)
 
-    backend._connection.execute = fail_edge_insert
+    backend._connection.execute = fail_insert
 
     with pytest.raises(RuntimeError, match="ingest failed"):
         backend.ingest_from_edgelist_dataframe(

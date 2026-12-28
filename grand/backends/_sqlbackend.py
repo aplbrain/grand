@@ -25,6 +25,18 @@ class _LockedConnection:
         with self._lock:
             return self._connection.execute(*args, **kwargs)
 
+    def begin_nested(self):
+        conn = self._connection
+        if conn.dialect.name == "sqlite":
+            # Let SQLAlchemy start the transaction first. sqlite3 can still
+            # defer BEGIN until the first write, in which case releasing the
+            # first savepoint would commit the changes.
+            if not conn.in_transaction():
+                conn.begin()
+            if not conn.connection.driver_connection.in_transaction:
+                conn.exec_driver_sql("BEGIN")
+        return conn.begin_nested()
+
     def __getattr__(self, name):
         return getattr(self._connection, name)
 
@@ -136,7 +148,7 @@ class SQLBackend(Backend):
             try:
                 yield
                 self._connection.commit()
-            except Exception:
+            except BaseException:
                 self._connection.rollback()
                 raise
 
@@ -151,7 +163,7 @@ class SQLBackend(Backend):
                 yield self
                 if outermost:
                     self._connection.commit()
-            except Exception:
+            except BaseException:
                 if outermost:
                     self._connection.rollback()
                 raise
