@@ -443,7 +443,8 @@ class InMemoryCachedBackend(CachedBackend):
     """
     A proxy Backend that serves as a cache for any other grand.Backend.
 
-    Wraps each call to the Backend with an LRU cache.
+    Cache snapshots of graph reads. Mutations and lifecycle calls always reach
+    the underlying backend.
 
     Cache operations are synchronized by cachetools, but calls across methods
     are not atomic and the wrapped backend defines mutation thread safety.
@@ -456,32 +457,47 @@ class InMemoryCachedBackend(CachedBackend):
         "LFUCache": cachetools.func.lfu_cache,
     }
 
-    _default_uncacheable_methods = [
+    _read_methods = {
+        "is_directed",
+        "has_node",
+        "has_edge",
+        "get_node_by_id",
+        "get_edge_by_id",
+        "get_node_count",
+        "get_edge_count",
+        "all_nodes_as_iterable",
+        "all_edges_as_iterable",
+        "get_node_neighbors",
+        "get_node_predecessors",
+        "get_node_successors",
+        "degree",
+        "in_degree",
+        "out_degree",
+        "degrees",
+        "in_degrees",
+        "out_degrees",
+        "existing_node_keys",
+        "degree_counts",
+    }
+
+    _write_methods = {
         "add_node",
         "add_nodes_from",
         "add_edge",
         "add_edges_from",
         "ingest_from_edgelist_dataframe",
-    ]
-
-    # These always reach the backend, even if a caller replaces the lists above
-    # and below. A cached removal would silently do nothing.
-    _removal_methods = [
         "remove_node",
         "remove_nodes_from",
         "remove_edge",
         "remove_edges_from",
         "clear_edges",
         "clear",
-    ]
-
-    _default_write_methods = [
-        "add_node",
-        "add_nodes_from",
-        "add_edge",
-        "add_edges_from",
-        "ingest_from_edgelist_dataframe",
-    ]
+        "commit",
+        "rollback",
+        "close",
+        "teardown",
+        "upgrade_edge_indexes",
+    }
 
     def __init__(
         self,
@@ -498,8 +514,9 @@ class InMemoryCachedBackend(CachedBackend):
         Arguments:
             backend (grand.Backend): The backend to cache
             dirty_cache_on_write (bool): Whether to clear the cache on writes
-            cache_type (str: "TTLCache"): The cache type to use. One of
-                ["LRUCache", "TTLCache"]
+            cache_type (str: "TTLCache"): LRUCache, LFUCache or TTLCache.
+            uncacheable_methods: Additional reads to pass through.
+            write_methods: Additional methods that can change the graph.
             **cache_kwargs: Additional arguments to pass to the cache
 
 
@@ -507,14 +524,10 @@ class InMemoryCachedBackend(CachedBackend):
         self.backend = backend
         self._stores_ids_as_text = getattr(backend, "_stores_ids_as_text", False)
         self._dirty_cache_on_write = dirty_cache_on_write
-        self._uncacheable_methods = [
-            *(uncacheable_methods or self._default_uncacheable_methods),
-            *self._removal_methods,
-        ]
-        self._write_methods = [
-            *(write_methods or self._default_write_methods),
-            *self._removal_methods,
-        ]
+        self._write_depth = 0
+        self._generation = 0
+        writes = self._write_methods.union(write_methods or ())
+        reads = self._read_methods.difference(uncacheable_methods or (), writes)
         if cache_type not in self._cache_types:
             raise ValueError(
                 f"Unknown cache type: {cache_type}. "
@@ -524,81 +537,70 @@ class InMemoryCachedBackend(CachedBackend):
 
         self._method_lookup = {}
 
-        def _dirty_cache_decorator(name: str):
-            method_ = getattr(self.backend, name)
+        for name in dir(backend):
+            if name.startswith("_") or name in ("cache_info", "clear_cache"):
+                continue
+            method = getattr(backend, name)
+            if not callable(method):
+                continue
+            if name in reads:
+                method = self._wrapped(name)
+                self._method_lookup[name] = method
+            elif name in writes and dirty_cache_on_write:
+                method = self._writer(method)
+            setattr(self, name, method)
 
-            def dirty_cache_dec_wrapper(*args, **kwargs):
-                if name in ("remove_nodes_from", "remove_edges_from"):
-                    args = tuple(map(self._clear_cache_between, args))
-                    kwargs = {
-                        key: self._clear_cache_between(value)
-                        for key, value in kwargs.items()
-                    }
-                try:
-                    result = method_(*args, **kwargs)
-                except BaseException:
-                    # Part of the write may have gone through before it failed.
-                    if (
-                        name == "ingest_from_edgelist_dataframe"
-                        or name in self._removal_methods
-                    ):
-                        self.clear_cache()
-                    raise
-                self.clear_cache()
-                return result
-
-            return dirty_cache_dec_wrapper
-
-        method_list = [
-            attribute
-            for attribute in dir(self.backend)
-            if callable(getattr(self.backend, attribute))
-            and not attribute.startswith("_")
-        ]
-        for method in method_list:
-            if method in self._uncacheable_methods:
-                setattr(self, method, getattr(self.backend, method))
-            else:
-                wrapped = self._wrapped(method)
-                self._method_lookup[method] = wrapped
-                setattr(self, method, wrapped)
-
-            if self._dirty_cache_on_write and method in self._write_methods:
-                setattr(self, method, _dirty_cache_decorator(method))
-
-    def _clear_cache_between(self, items):
-        """
-        Let a lazy input that reads this graph see the removals made so far.
-        """
-        # Subclasses of these can still read the graph while they are iterated.
-        if type(items) in (list, tuple, set, frozenset, dict, str):
-            return items
-        try:
-            iterator = iter(items)
-        except TypeError:
-            return items
-
-        def lazy_items():
-            for item in iterator:
-                yield item
+    def _writer(self, method):
+        def write(*args, **kwargs):
+            # A lazy batch can read this graph between individual writes.
+            self._write_depth += 1
+            try:
+                return method(*args, **kwargs)
+            finally:
+                self._write_depth -= 1
+                # Even a failed operation can have changed the graph.
                 self.clear_cache()
 
-        return lazy_items()
+        return write
+
+    @property
+    def _cache_reads(self):
+        return not self._write_depth and getattr(self.backend, "_cache_reads", True)
+
+    @property
+    def _cache_revision(self):
+        return self._generation, getattr(self.backend, "_cache_revision", None)
 
     def _wrapped(self, method: str) -> Callable:
-        def snapshot(*args, **kwargs):
+        def snapshot(revision, /, *args, **kwargs):
             result = getattr(self.backend, method)(*args, **kwargs)
-            return tuple(result) if isinstance(result, Iterator) else deepcopy(result)
+            if isinstance(result, Iterator):
+                result = tuple(result)
+            return deepcopy(result)
 
         cached = self._cache_factory()(snapshot)
 
         def wrapped(*args, **kwargs):
-            if method == "get_node_count" and kwargs.get("exact"):
-                return snapshot(*args, **kwargs)
-            # A transaction may roll back. Keep uncommitted values out of the cache.
-            if not getattr(self.backend, "_cache_reads", True):
-                return snapshot(*args, **kwargs)
-            return deepcopy(cached(*args, **kwargs))
+            if not self._cache_reads or (
+                method == "get_node_count" and kwargs.get("exact")
+            ):
+                return snapshot(None, *args, **kwargs)
+            revision = (
+                self._cache_revision if self._dirty_cache_on_write else self._generation
+            )
+            if args or kwargs:
+                values = args + tuple(kwargs[k] for k in sorted(kwargs))
+                if any(isinstance(v, Iterator) for v in values):
+                    return snapshot(None, *args, **kwargs)
+                try:
+                    hash(values)
+                except TypeError:
+                    return snapshot(None, *args, **kwargs)
+                if self._stores_ids_as_text:
+                    # SQL and DynamoDB distinguish Python-equal IDs such as
+                    # 1 and 1.0, or even 0.0 and -0.0.
+                    revision = (revision, tuple(map(str, values)))
+            return deepcopy(cached(revision, *args, **kwargs))
 
         wrapped.cache_clear = cached.cache_clear
         wrapped.cache_info = cached.cache_info
@@ -628,7 +630,9 @@ class InMemoryCachedBackend(CachedBackend):
         Clear the cache.
 
         """
-        for _, method in self._method_lookup.items():
+        # A read already in flight can finish after cache_clear().
+        self._generation += 1
+        for method in self._method_lookup.values():
             method.cache_clear()
 
     def cache_info(self):
