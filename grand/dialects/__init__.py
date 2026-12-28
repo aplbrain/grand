@@ -115,14 +115,42 @@ class NetworkXDialect(nx.Graph):
     def add_edges_from(self, ebunch_to_add, **attr):
         return self.parent.backend.add_edges_from(ebunch_to_add, **attr)
 
+    def _removal_method(self, name: str):
+        # The inherited methods edit temporary copies of the adjacency, so a
+        # backend without its own method must fail before anything is read.
+        method = getattr(self.parent.backend, name, None)
+        if method is None:
+            raise NotImplementedError(f"This backend does not support {name}")
+        return method
+
     def remove_node(self, name: Hashable):
+        remove = self._removal_method("remove_node")
         warn_on_integer_id(self.parent, name)
-        if hasattr(self.parent.backend, "remove_node"):
-            return self.parent.backend.remove_node(name)
-        raise NotImplementedError
+        return remove(name)
+
+    def remove_nodes_from(self, nodes):
+        backend = self.parent.backend
+        if hasattr(backend, "remove_nodes_from") or not hasattr(backend, "remove_node"):
+            return self._removal_method("remove_nodes_from")(nodes)
+        for node in nodes:
+            try:
+                backend.remove_node(node)
+            except KeyError:
+                pass  # NetworkX ignores missing nodes here.
 
     def remove_edge(self, u: Hashable, v: Hashable):
-        raise NotImplementedError
+        remove = self._removal_method("remove_edge")
+        warn_on_integer_id(self.parent, u, v)
+        return remove(u, v)
+
+    def remove_edges_from(self, ebunch):
+        return self._removal_method("remove_edges_from")(ebunch)
+
+    def clear_edges(self):
+        return self._removal_method("clear_edges")()
+
+    def clear(self):
+        return self._removal_method("clear")()
 
     def neighbors(self, u: Hashable) -> Generator:
         warn_on_integer_id(self.parent, u)

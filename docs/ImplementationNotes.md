@@ -19,3 +19,9 @@ Alternatively, you can call the `add_node` operation with the `upsert` flag set 
 Grand shows a `UserWarning` the first time you use an integer ID through `G.nx`, once per graph. Bulk writes (`add_nodes_from`, `add_edges_from` and DataFrame imports) and direct backend calls don't warn. If an older SQL table returns integers, iterating over edges can also trigger the warning. Use the IDs that `G.nx.nodes` returns for that graph.
 
 **SQL imports of `float32` IDs** convert the values to Python floats first, so `1.2` is stored as `"1.2000000476837158"`. Look it up with `float(np.float32(1.2))`, or convert the column to text before your first import. Older versions could store the node as `"1.2"` and its edge endpoint as `"1.2000000476837158"`. Reimporting updates those edges and adds the missing nodes. It leaves the old nodes and their metadata in place.
+
+## Removing nodes and edges
+
+On the default `NetworkXBackend`, `G.nx` supports `remove_node`, `remove_nodes_from`, `remove_edge`, `remove_edges_from`, `clear_edges` and `clear`, with or without a cache. `SQLBackend` and `GremlinBackend` support only `remove_node` and `remove_nodes_from`. Anything else raises `NotImplementedError` and leaves the graph as it was.
+
+Backends can add support by defining a method with the same name.

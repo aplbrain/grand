@@ -94,6 +94,42 @@ class NetworkXBackend(Backend):
         """
         self._nx_graph.add_edge(u, v, **metadata)
 
+    def remove_node(self, node_name: Hashable) -> None:
+        """
+        Remove a node and its edges. Raises NetworkXError if it is missing.
+        """
+        self._nx_graph.remove_node(node_name)
+
+    def remove_nodes_from(self, nodes) -> None:
+        """
+        Remove several nodes and their edges, ignoring missing nodes.
+        """
+        self._nx_graph.remove_nodes_from(nodes)
+
+    def remove_edge(self, u: Hashable, v: Hashable) -> None:
+        """
+        Remove an edge. Raises NetworkXError if it is missing.
+        """
+        self._nx_graph.remove_edge(u, v)
+
+    def remove_edges_from(self, ebunch) -> None:
+        """
+        Remove several edges, ignoring missing edges.
+        """
+        self._nx_graph.remove_edges_from(ebunch)
+
+    def clear_edges(self) -> None:
+        """
+        Remove every edge and keep the nodes.
+        """
+        self._nx_graph.clear_edges()
+
+    def clear(self) -> None:
+        """
+        Remove every node and edge.
+        """
+        self._nx_graph.clear()
+
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Collection:
         """
         Get a list of all edges in this graph, arbitrary sort.
