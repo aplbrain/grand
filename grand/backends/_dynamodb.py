@@ -1,9 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
 from typing import Collection, Hashable, Optional
 import time
 
 import pandas as pd
 import boto3
 from boto3.dynamodb.conditions import Key
+from boto3.dynamodb.types import TypeSerializer
 
 from .backend import Backend
 from ._edge_identity import edge_identity
@@ -14,6 +16,7 @@ _EDGE_SOURCE_INDEX = "grand_Source"
 _EDGE_TARGET_INDEX = "grand_Target"
 # Both BatchGetItem and TransactWriteItems accept up to 100 items.
 _ITEM_LIMIT = 100
+_MAX_WORKERS = 8
 
 
 def _ingest_batches(edgelist, source, target):
@@ -38,6 +41,28 @@ def _ingest_batches(edgelist, source, target):
             edges[pair] = {key: row[key] for key in fields}
     if edges:
         yield nodes, edges
+
+
+def _independent_batches(batches):
+    """Wait for new endpoints and repeated edges before starting dependent writes."""
+    group = []
+    pending_nodes = set()
+    pending_edges = set()
+    for nodes, edges in batches:
+        if (
+            len(group) == _MAX_WORKERS
+            or not pending_edges.isdisjoint(edges)
+            or any(node in pending_nodes for pair in edges for node in pair)
+        ):
+            yield group
+            group = []
+            pending_nodes.clear()
+            pending_edges.clear()
+        group.append((nodes, edges))
+        pending_nodes.update(nodes)
+        pending_edges.update(edges)
+    if group:
+        yield group
 
 
 def _set_attributes(attributes: dict) -> dict:
@@ -208,9 +233,9 @@ class DynamoDBBackend(Backend):
             self._node_table.delete()
             self._edge_table.delete()
 
-    def _new_node(self, node_name: Hashable) -> dict:
+    def _new_node(self, key) -> dict:
         return {
-            "Item": {self._primary_key: str(node_name)},
+            "Item": {self._primary_key: key},
             "ConditionExpression": "attribute_not_exists(#pk)",
             "ExpressionAttributeNames": {"#pk": self._primary_key},
         }
@@ -225,7 +250,7 @@ class DynamoDBBackend(Backend):
             )
 
         try:
-            return self._node_table.put_item(**self._new_node(node_name))
+            return self._node_table.put_item(**self._new_node(str(node_name)))
         except self._client.exceptions.ConditionalCheckFailedException:
             # The node is already present and there is nothing to update.
             pass
@@ -325,7 +350,12 @@ class DynamoDBBackend(Backend):
             self._edge_target_key: str(v),
             **metadata,
         }
-        return {"Key": {self._primary_key: edge_id}, **_set_attributes(attributes)}
+        update = {"Key": {self._primary_key: edge_id}, **_set_attributes(attributes)}
+        if edge_id.startswith("__"):
+            # The first two assignments are Source and Target. A colliding
+            # legacy key may have changed owners since we read it.
+            update["ConditionExpression"] = "#k0 = :v0 AND #k1 = :v1"
+        return update
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
@@ -602,7 +632,7 @@ class DynamoDBBackend(Backend):
         for attempt in range(6):
             if attempt:
                 time.sleep(0.05 * 2 ** (attempt - 1))
-            result = self._resource.batch_get_item(RequestItems=requests)
+            result = self._client.batch_get_item(RequestItems=requests)
             yield result["Responses"]
             requests = result.get("UnprocessedKeys")
             if not requests:
@@ -614,7 +644,7 @@ class DynamoDBBackend(Backend):
         pk = self._primary_key
         names = {f"#k{i}": field for i, field in enumerate((pk, *fields))}
         return {
-            "Keys": [{pk: key} for key in keys],
+            "Keys": [{pk: {"S": key}} for key in keys],
             "ConsistentRead": True,
             "ProjectionExpression": ", ".join(names),
             "ExpressionAttributeNames": names,
@@ -640,11 +670,11 @@ class DynamoDBBackend(Backend):
         matches = {}
         for items in self._batch_get_items(requests):
             for item in items.get(self._node_table_name, []):
-                missing.discard(item[pk])
+                missing.discard(item[pk]["S"])
             for item in items.get(self._edge_table_name, []):
                 # A__B -> C and A -> B__C have the same legacy ID.
-                pair = str(item[source]), str(item[target])
-                if legacy.get(pair) == item[pk]:
+                pair = item[source]["S"], item[target]["S"]
+                if legacy.get(pair) == item[pk]["S"]:
                     matches[ids[pair]] = pair
 
         # Prefer the current ID if both formats exist, as in _edge_item.
@@ -652,7 +682,7 @@ class DynamoDBBackend(Backend):
             requests = {self._edge_table_name: self._key_request(matches)}
             for items in self._batch_get_items(requests):
                 for item in items.get(self._edge_table_name, []):
-                    del matches[item[pk]]
+                    del matches[item[pk]["S"]]
             for pair in matches.values():
                 ids[pair] = legacy[pair]
         return missing, ids
@@ -660,19 +690,21 @@ class DynamoDBBackend(Backend):
     def _write_batch(self, missing, edges, ids):
         # Guard against a concurrent node creation between the read and write.
         writes = [
-            {"Put": {"TableName": self._node_table_name, **self._new_node(node)}}
+            {"Put": {"TableName": self._node_table_name, **self._new_node({"S": node})}}
             for node in missing
         ]
-        writes.extend(
-            {
-                "Update": {
-                    "TableName": self._edge_table_name,
-                    **self._edge_update(u, v, attributes, ids[u, v]),
-                }
+        # Use the low-level client for concurrent requests. Boto3 resources
+        # aren't safe to share between threads.
+        serialize = TypeSerializer().serialize
+        for (u, v), attrs in edges.items():
+            update = self._edge_update(u, v, attrs, ids[u, v])
+            update["Key"] = {self._primary_key: {"S": ids[u, v]}}
+            values = update["ExpressionAttributeValues"]
+            update["ExpressionAttributeValues"] = {
+                key: serialize(value) for key, value in values.items()
             }
-            for (u, v), attributes in edges.items()
-        )
-        client = self._resource.meta.client
+            writes.append({"Update": {"TableName": self._edge_table_name, **update}})
+        client = self._client
         try:
             client.transact_write_items(TransactItems=writes)
         except client.exceptions.ClientError as exc:
@@ -692,21 +724,32 @@ class DynamoDBBackend(Backend):
             self._write_batch(missing & endpoints, left, ids)
             self._write_batch(missing - endpoints, dict(pairs[mid:]), ids)
 
+    def _ingest_batch(self, nodes, edges):
+        missing, ids = self._batch_keys(nodes, edges)
+        self._write_batch(missing, edges, ids)
+
     def ingest_from_edgelist_dataframe(
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
     ) -> dict:
         """Merge supplied edge attributes, preserving existing node metadata.
 
-        Each batch commits with its endpoints. Earlier batches remain committed
-        if a later one fails. For repeated edges the last row wins, and
-        `edge_count` includes all input rows.
+        Each batch commits with its missing endpoints. Independent batches can
+        commit in any order. On failure, committed batches remain and the import
+        can be rerun. The last row wins for repeated edges. `edge_count` counts
+        all input rows.
         """
         tic = time.time()
         node_count = 0
-        for nodes, edges in _ingest_batches(edgelist, source_column, target_column):
-            missing, ids = self._batch_keys(nodes, edges)
-            self._write_batch(missing, edges, ids)
-            node_count += len(nodes)
+        batches = _ingest_batches(edgelist, source_column, target_column)
+        with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as workers:
+            for group in _independent_batches(batches):
+                if len(group) == 1:
+                    self._ingest_batch(*group[0])
+                else:
+                    pending = [workers.submit(self._ingest_batch, *b) for b in group]
+                    for job in pending:
+                        job.result()
+                node_count += sum(len(nodes) for nodes, _ in group)
 
         return {
             "node_count": node_count,

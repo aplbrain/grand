@@ -397,9 +397,17 @@ class InMemoryCachedBackend(CachedBackend):
 
         self._method_lookup = {}
 
-        def _dirty_cache_decorator(method_: Callable):
+        def _dirty_cache_decorator(name: str):
+            method_ = getattr(self.backend, name)
+
             def dirty_cache_dec_wrapper(*args, **kwargs):
-                result = method_(*args, **kwargs)
+                try:
+                    result = method_(*args, **kwargs)
+                except BaseException:
+                    # Earlier batches may have committed before an interruption.
+                    if name == "ingest_from_edgelist_dataframe":
+                        self.clear_cache()
+                    raise
                 self.clear_cache()
                 return result
 
@@ -420,9 +428,7 @@ class InMemoryCachedBackend(CachedBackend):
                 setattr(self, method, wrapped)
 
             if self._dirty_cache_on_write and method in self._write_methods:
-                setattr(
-                    self, method, _dirty_cache_decorator(getattr(self.backend, method))
-                )
+                setattr(self, method, _dirty_cache_decorator(method))
 
     def _wrapped(self, method: str) -> Callable:
         def snapshot(*args, **kwargs):
