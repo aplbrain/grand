@@ -59,13 +59,14 @@ def test_listings_and_neighbors_are_text(graph):
 def test_paths_through_mixed_names(graph):
     graph.nx.add_edge(12, "bridge")
     graph.nx.add_edge("bridge", 13)
-    graph.nx.add_edge(12, 14)
-
-    assert nx.has_path(graph.nx, 12, 13)
     assert nx.has_path(graph.nx, 12, "13")
     assert nx.has_path(graph.nx, "12", "13")
-    assert nx.has_path(graph.nx, 12, "14")
     assert nx.shortest_path(graph.nx, "12", "13") == ["12", "bridge", "13"]
+
+    # Branching at the source lets bidirectional search meet at "bridge".
+    graph.nx.add_edge(12, 14)
+    assert nx.has_path(graph.nx, 12, 13)
+    assert nx.has_path(graph.nx, 12, "14")
 
 
 def test_equal_floats_and_integers_stay_separate(graph):

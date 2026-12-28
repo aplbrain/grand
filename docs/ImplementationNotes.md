@@ -12,7 +12,8 @@ Alternatively, you can call the `add_node` operation with the `upsert` flag set 
 
 ## Node IDs in SQL and DynamoDB
 
-`SQLBackend` and `DynamoDBBackend` store node IDs as text, using `str(node)`. This means `1` and `"1"` are the same node, while `2` and `2.0` are different nodes. You can pass either form when you look up a node, an edge or a degree. Node lists, edge lists and neighbors always come back as text.
+`SQLBackend` and `DynamoDBBackend` store node IDs as text, using `str(node)`. This means `1` and `"1"` name the same node, while `2` and `2.0` name different nodes. You can use integers or their string equivalents for node and edge lookups. Node lists, edge lists and neighbors return IDs as text.
 
--   **Paths:** NetworkX compares the IDs you pass with the text IDs it gets back, so use text for both ends of a path. After `add_edge(12, 13)` on a directed graph, `nx.has_path(G.nx, "12", "13")` is `True` but `nx.has_path(G.nx, 12, 13)` is `False`.
--   **`float32` columns:** SQL DataFrame imports convert these to Python floats first, so `1.2` is stored as `"1.2000000476837158"`. Look it up with `float(np.float32(1.2))`, or convert the column to text before you import it. Older versions stored the nodes, but not the edges, as `"1.2"`. Importing the same data again updates those edges and adds the missing nodes, but leaves the old nodes in place.
+**Use text IDs at both ends of a NetworkX path.** NetworkX compares the IDs you pass with the text IDs it gets back. On a directed graph with just one edge added by `G.nx.add_edge(12, 13)`, `nx.has_path(G.nx, "12", "13")` returns `True` but `nx.has_path(G.nx, 12, 13)` returns `False`.
+
+**SQL imports of `float32` IDs** convert the values to Python floats first, so `1.2` is stored as `"1.2000000476837158"`. Look it up with `float(np.float32(1.2))`, or convert the column to text before your first import. Older versions could store the node as `"1.2"` and its edge endpoint as `"1.2000000476837158"`. Reimporting updates those edges and adds the missing nodes. It leaves the old nodes and their metadata in place.
