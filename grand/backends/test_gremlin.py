@@ -5,6 +5,7 @@ import pytest
 pytest.importorskip("gremlin_python")
 from gremlin_python.driver.remote_connection import RemoteTraversal  # noqa: E402
 from gremlin_python.process.anonymous_traversal import traversal  # noqa: E402
+from gremlin_python.process.graph_traversal import __  # noqa: E402
 from gremlin_python.process.strategies import PartitionStrategy, SubgraphStrategy  # noqa: E402
 from gremlin_python.process.traversal import Traverser  # noqa: E402
 
@@ -35,8 +36,12 @@ def test_predecessors_start_from_requested_node():
     assert backend.get_node_predecessors("child") == ["parent"]
     assert [(name, args) for name, args in traversal.calls] == [
         ("V", ()),
+        ("has_not", (GRAPH_ID,)),
         ("has", ("__id", "child")),
-        ("in_", ()),
+        ("inE", ()),
+        ("has_not", (GRAPH_ID,)),
+        ("where", (__.other_v().has_not(GRAPH_ID),)),
+        ("otherV", ()),
         ("values", ("__id",)),
         ("toList", ()),
     ]
@@ -146,6 +151,7 @@ def test_graph_id_partitions_both_reads_and_writes(gremlin):
             "readPartitions": ["a"],
             "writePartition": "a",
         }
+    assert ["addV", "__node"] in remote.submit.call_args_list[1].args[0].step_instructions
     assert not graph.bytecode.source_instructions
 
 
@@ -180,6 +186,7 @@ def test_teardown_only_drops_vertices_owned_exclusively_by_this_graph(gremlin):
     shared = check.step_instructions[-2][1]
     assert drop.step_instructions == [
         ["V"],
+        ["hasLabel", "__node"],
         ["has", GRAPH_ID, "a"],
         ["has", "__id"],
         ["not", shared],
@@ -193,6 +200,123 @@ def test_teardown_only_drops_vertices_owned_exclusively_by_this_graph(gremlin):
         ["hasLabel", "__edge"],
         ["has", GRAPH_ID, "a"],
         ["otherV"],
+        ["hasLabel", "__node"],
         ["has", GRAPH_ID, "a"],
         ["has", "__id"],
     ]
+
+
+def test_unscoped_backend_excludes_scoped_graphs(gremlin):
+    graph, remote = gremlin
+    backend = GremlinBackend(graph)
+    remote.submit.side_effect = lambda bytecode: RemoteTraversal(
+        iter([Traverser(0)] if bytecode.step_instructions[-1] == ["count"] else ())
+    )
+    backend.get_node_count()
+    backend.get_edge_count()
+    backend.has_node("u")
+    list(backend.all_nodes_as_iterable())
+    list(backend.all_edges_as_iterable())
+    backend.get_node_neighbors("u")
+    for call in remote.submit.call_args_list:
+        assert call.args[0].step_instructions[1] == ["hasNot", GRAPH_ID]
+
+    remote.reset_mock()
+    with pytest.raises(KeyError):
+        backend.get_edge_by_id("u", "v")
+    assert remote.submit.call_args.args[0].step_instructions[:7] == [
+        ["V"],
+        ["hasNot", GRAPH_ID],
+        ["has", "__id", "u"],
+        ["outE"],
+        ["hasNot", GRAPH_ID],
+        ["as", "e"],
+        ["inV"],
+    ]
+
+
+def test_unscoped_remove_node_refuses_to_drop_edges_of_scoped_graphs(gremlin):
+    graph, remote = gremlin
+    remote.submit.side_effect = [RemoteTraversal(iter([Traverser("shared")]))]
+    with pytest.raises(ValueError, match="shared"):
+        GremlinBackend(graph).remove_node("u")
+    remote.submit.assert_called_once()
+
+    remote.reset_mock()
+    remote.submit.side_effect = lambda bytecode: RemoteTraversal(iter(()))
+    GremlinBackend(graph).remove_node("u")
+    check, drop = [call.args[0].step_instructions for call in remote.submit.call_args_list]
+    own = [["V"], ["has", "__id", "u"], ["hasNot", GRAPH_ID]]
+    shared = __.both_e().or_(__.has(GRAPH_ID), __.other_v().has(GRAPH_ID)).bytecode
+    assert check[:4] == [*own, ["where", shared]]
+    assert drop == [*own, ["not", shared], ["drop"]]
+
+
+@pytest.mark.parametrize(
+    "graph_id, own", [(None, ["hasNot", GRAPH_ID]), ("a", ["hasLabel", "__node"])]
+)
+def test_node_reads_only_match_own_vertices(gremlin, graph_id, own):
+    graph, remote = gremlin
+    backend = GremlinBackend(graph, graph_id=graph_id)
+    list(backend.all_nodes_as_iterable())
+    list(backend.all_nodes_as_iterable(include_metadata=True))
+    backend.has_node("u")
+    remote.submit.side_effect = [RemoteTraversal(iter([Traverser(0)]))]
+    backend.get_node_count()
+    assert remote.submit.call_count == 4
+    for call in remote.submit.call_args_list:
+        assert call.args[0].step_instructions[:2] == [["V"], own]
+
+
+@pytest.mark.parametrize("graph_id", [None, "a"])
+def test_edge_reads_check_the_edge_and_its_other_end(gremlin, graph_id):
+    graph, remote = gremlin
+    backend = GremlinBackend(graph, graph_id=graph_id)
+    for include_metadata in (False, True):
+        backend.get_node_neighbors("u", include_metadata)
+        backend.get_node_predecessors("u", include_metadata)
+        list(backend.all_edges_as_iterable(include_metadata))
+    remote.submit.side_effect = [RemoteTraversal(iter([Traverser(0)]))]
+    backend.get_edge_count()
+    if graph_id is None:
+        own_node, own_edge = ["hasNot", GRAPH_ID], ["hasNot", GRAPH_ID]
+        other_end = __.other_v().has_not(GRAPH_ID)
+    else:
+        own_node, own_edge = ["hasLabel", "__node"], ["hasLabel", "__edge"]
+        other_end = __.other_v().has_label("__node")
+    assert remote.submit.call_count == 7
+    for call in remote.submit.call_args_list:
+        steps = call.args[0].step_instructions
+        edge = next(i for i, step in enumerate(steps) if step[0] in ("outE", "inE"))
+        assert steps[1] == own_node
+        assert steps[edge + 1 : edge + 3] == [own_edge, ["where", other_end.bytecode]]
+
+
+def test_scoped_writes_only_match_vertices_and_edges_with_grand_labels(gremlin):
+    graph, remote = gremlin
+    backend = GremlinBackend(graph, graph_id="a")
+    own_v = [["V"], ["hasLabel", "__node"], ["has", "__id", "v"]]
+
+    remote.submit.side_effect = lambda bytecode: RemoteTraversal(iter([Traverser({})]))
+    backend.add_node("v", {"k": 1})
+    assert remote.submit.call_args.args[0].step_instructions == [*own_v, ["property", "k", 1]]
+    backend.add_edge("v", "v", {"k": 1})
+    assert remote.submit.call_args.args[0].step_instructions == [
+        *own_v,
+        ["outE"],
+        ["hasLabel", "__edge"],
+        ["as", "e"],
+        ["inV"],
+        *own_v[1:],
+        ["select", "e"],
+        ["property", "k", 1],
+    ]
+
+    # Lookups find nothing, so both the vertex and the edge are created.
+    remote.submit.side_effect = lambda bytecode: RemoteTraversal(
+        iter(() if bytecode.step_instructions[-1][0] == "valueMap" else [Traverser({})])
+    )
+    backend.add_edge("v", "v", {})
+    steps = remote.submit.call_args.args[0].step_instructions
+    assert steps[:4] == [*own_v, ["addE", "__edge"]]
+    assert steps[5][1].step_instructions == own_v

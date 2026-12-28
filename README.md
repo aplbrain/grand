@@ -14,6 +14,8 @@
 pip install grand-graph
 ```
 
+If you have a SQL graph from 0.7 or 0.8, [check its keys and look for duplicate edges before upgrading](docs/SQL-upgrades.md).
+
 ## Example use-cases
 
 -   Write NetworkX commands to analyze true-serverless graph databases using DynamoDB\*
@@ -90,6 +92,8 @@ print(G.nx.edges(data=True)) # contains attributes, even though graph is stored 
 
 If you share a Gremlin datastore, pass a unique `graph_id` when you create the backend. Grand uses TinkerPop's `PartitionStrategy` to tag new vertices and edges. Reuse the same ID to reopen the graph. Existing untagged data stays outside it.
 
+Grand labels vertices in a scoped graph `__node`. It ignores tagged vertices with other labels, including vertices created by development versions that set `graph_id` without setting the label. A graph created with those versions may appear empty when reopened. Reserve the combination of the `__node` label and the `__grand_graph_id` property for Grand, since Grand treats those vertices as its own.
+
 ```python
 from grand.backends._gremlin import GremlinBackend
 
@@ -97,7 +101,7 @@ backend = GremlinBackend(g, graph_id="experiment-42")
 backend.teardown(yes_i_am_sure=True)
 ```
 
-Use a traversal source `g` that can see **all** incident edges. Dropping a vertex also removes its edges, so Grand refuses teardown if it finds a connection outside the graph. Calling `teardown()` without confirmation does nothing. A backend created without a `graph_id` cannot tear down a graph.
+Use a traversal source `g` that can see **all** incident edges. Dropping a vertex also removes its edges, so Grand refuses teardown if it finds a connection outside the graph. It cannot detect edges that `g` hides. Calling `teardown()` without confirmation does nothing. A backend created without a `graph_id` ignores data tagged by scoped graphs and cannot tear down a graph.
 
 ## Current Support
 
