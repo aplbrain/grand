@@ -333,6 +333,9 @@ class IGraphDialect(nx.Graph):
     def get_edgelist(self):
         return self.parent.backend.all_edges_as_iterable(include_metadata=False)
 
+    def is_directed(self) -> bool:
+        return self.parent.backend.is_directed()
+
 
 class NetworkitDialect:
     """
@@ -385,6 +388,9 @@ class NetworkitDialect:
 
     def degreeOut(self, v):
         return self.parent.backend.out_degree(v)
+
+    def isDirected(self) -> bool:
+        return self.parent.backend.is_directed()
 
     def density(self):
         # TODO: implement backend#degree?

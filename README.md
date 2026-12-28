@@ -102,6 +102,19 @@ G.nx.add_edge("Jordan", "Grand", weight=1)
 print(G.nx.edges(data=True)) # contains attributes, even though graph is stored in networkit
 ```
 
+### Directed graphs
+
+Use `grand.DiGraph`, or pass `directed=True` to `grand.Graph`, to create a directed graph. An existing backend keeps the direction it was created with, so create it with `directed=True` before passing it to `DiGraph`:
+
+```python
+import grand
+from grand.backends import NetworkXBackend
+
+G = grand.DiGraph(backend=NetworkXBackend(directed=True))
+```
+
+Grand raises a `ValueError` if you ask for a direction that the backend doesn't have. Without a `directed` argument, `grand.Graph(backend=backend)` accepts either kind. Gremlin graphs are always directed, so `GremlinBackend` rejects `directed=False`.
+
 ### Undirected edges in DynamoDB
 
 In an undirected graph, adding B–A after A–B updates the same edge. Grand keeps the original endpoint order and any attributes you leave out. It checks both orders of the current and legacy keys, so an undirected import can read up to four keys per edge.

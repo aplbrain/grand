@@ -32,11 +32,17 @@ class Graph:
 
         The only positional argument is the backend to use. All other arguments
         are passed to the backend's constructor, if a type is provided.
-        Otherwise, kwargs are ignored.
+        Otherwise, kwargs other than `directed` are ignored.
 
         Arguments:
             backend (Backend): The backend to use. If none is provided, will
                 default to _DEFAULT_BACKEND.
+            directed (bool): The direction the backend must have. If omitted,
+                an existing backend keeps its own direction and a new one uses
+                its default.
+
+        Raises:
+            ValueError: If the backend does not have the requested direction.
 
         """
         self.backend = backend or _DEFAULT_BACKEND
@@ -45,6 +51,15 @@ class Graph:
         # kwargs from the constructor:
         if isinstance(self.backend, type):
             self.backend = self.backend(**backend_kwargs)
+
+        directed = backend_kwargs.get("directed")
+        if directed is not None:
+            actual = bool(self.backend.is_directed())
+            if actual != bool(directed):
+                raise ValueError(
+                    f"directed={bool(directed)} was requested, but the "
+                    f"{type(self.backend).__name__} has directed={actual}"
+                )
 
         # Attach dialects:
         self.attach_dialect("nx", NetworkXDialect)
@@ -76,11 +91,18 @@ class DiGraph(Graph):
 
         The only positional argument is the backend to use. All other arguments
         are passed to the backend's constructor, if a type is provided.
-        Otherwise, kwargs are ignored.
+        Otherwise, kwargs other than `directed` are ignored.
 
         Arguments:
             backend (Backend): The backend to use. If none is provided, will
-                default to _DEFAULT_BACKEND.
+                default to _DEFAULT_BACKEND. An existing backend must already
+                be directed.
+
+        Raises:
+            ValueError: If the backend is undirected or `directed` is False.
 
         """
+        directed = backend_kwargs.get("directed")
+        if directed is not None and not directed:
+            raise ValueError("A DiGraph cannot be created with directed=False")
         super().__init__(backend, **{**backend_kwargs, "directed": True})
