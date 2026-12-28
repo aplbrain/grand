@@ -193,6 +193,15 @@ def test_directed_all_degrees_scan_once(backend):
     backend._edge_table.scan.assert_called_once_with()
 
 
+def test_directed_degrees_preserve_pre_index_endpoint_types(backend):
+    backend._edge_table.scan.return_value = {
+        "Items": [{"ID": "__1__2", "Source": 1, "Target": 2}]
+    }
+    assert backend.degrees() == {1: 1, 2: 1}
+    assert backend.in_degrees() == {2: 1}
+    assert backend.out_degrees() == {1: 1}
+
+
 def test_undirected_bulk_degrees_scan_edges_once_and_deduplicate(backend):
     backend._directed = False
     backend._edge_table.scan.return_value = {

@@ -639,8 +639,10 @@ class DynamoDBBackend(Backend):
         requested = None if nbunch is None else list(nbunch)
         degrees = {} if requested is None else {str(node): 0 for node in requested}
         for edge in self._all_edge_items():
-            source = str(edge[self._edge_source_key])
-            target = str(edge[self._edge_target_key])
+            source = edge[self._edge_source_key]
+            target = edge[self._edge_target_key]
+            if not self._directed:
+                source, target = str(source), str(target)
             if requested is None or source in degrees:
                 degrees[source] = degrees.get(source, 0) + 1
             if (self._directed or target != source) and (
