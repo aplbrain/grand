@@ -67,6 +67,8 @@ class SQLBackend(Backend):
 
     """
 
+    _stores_ids_as_text = True
+
     def __init__(
         self,
         directed: bool = False,

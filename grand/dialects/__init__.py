@@ -1,3 +1,4 @@
+from functools import partial
 from typing import Hashable, Generator, List, Tuple, Union
 from typing import TYPE_CHECKING
 
@@ -9,6 +10,7 @@ from networkx.classes.reportviews import EdgeView, OutEdgeView
 from networkx.classes.coreviews import AdjacencyView, AtlasView
 
 from ..backends._node_id import TextKeyDict
+from ._id_warning import warn_on_integer_id
 
 
 class _GrandAdjacencyView(AdjacencyView):
@@ -19,6 +21,7 @@ class _GrandAdjacencyView(AdjacencyView):
         self._pred_or_succ = pred_or_succ
 
     def __getitem__(self, name):
+        warn_on_integer_id(self._parent, name)
         if self._pred_or_succ == "pred":
             neighbors = self._parent.backend.get_node_predecessors(
                 name, include_metadata=True
@@ -29,6 +32,8 @@ class _GrandAdjacencyView(AdjacencyView):
             )
         # Copying to a plain dict would lose the lookup by equivalent IDs.
         if isinstance(neighbors, TextKeyDict):
+            if not self._parent._warned_on_integer_id:
+                neighbors._on_inexact_lookup = partial(warn_on_integer_id, self._parent)
             return neighbors
         return dict(neighbors.items())
 
@@ -53,6 +58,7 @@ class _GrandNodeAtlasView(AtlasView):
         self.parent = parent.parent
 
     def __getitem__(self, key):
+        warn_on_integer_id(self.parent, key)
         return self.parent.backend.get_node_by_id(key)
 
     def __len__(self):
@@ -96,18 +102,21 @@ class NetworkXDialect(nx.Graph):
         self.parent = parent
 
     def add_node(self, name: Hashable, **kwargs):
+        warn_on_integer_id(self.parent, name)
         return self.parent.backend.add_node(name, kwargs)
 
     def add_nodes_from(self, nodes_for_adding, **attr):
         return self.parent.backend.add_nodes_from(nodes_for_adding, **attr)
 
     def add_edge(self, u: Hashable, v: Hashable, **kwargs):
+        warn_on_integer_id(self.parent, u, v)
         return self.parent.backend.add_edge(u, v, kwargs)
 
     def add_edges_from(self, ebunch_to_add, **attr):
         return self.parent.backend.add_edges_from(ebunch_to_add, **attr)
 
     def remove_node(self, name: Hashable):
+        warn_on_integer_id(self.parent, name)
         if hasattr(self.parent.backend, "remove_node"):
             return self.parent.backend.remove_node(name)
         raise NotImplementedError
@@ -116,12 +125,15 @@ class NetworkXDialect(nx.Graph):
         raise NotImplementedError
 
     def neighbors(self, u: Hashable) -> Generator:
+        warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_neighbors(u)
 
     def predecessors(self, u: Hashable) -> Generator:
+        warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_predecessors(u)
 
     def successors(self, u: Hashable) -> Generator:
+        warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_neighbors(u)
 
     @property
@@ -222,6 +234,7 @@ class NetworkXDialect(nx.Graph):
         return total
 
     def in_degree(self, nbunch=None, weight=None):
+        warn_on_integer_id(self.parent, nbunch)
         if weight is None:
             if self._is_single_node(nbunch):
                 return self.parent.backend.in_degree(nbunch)
@@ -236,6 +249,7 @@ class NetworkXDialect(nx.Graph):
         }
 
     def out_degree(self, nbunch=None, weight=None):
+        warn_on_integer_id(self.parent, nbunch)
         if weight is None:
             if self._is_single_node(nbunch):
                 return self.parent.backend.out_degree(nbunch)
@@ -249,6 +263,7 @@ class NetworkXDialect(nx.Graph):
         }
 
     def degree(self, nbunch=None, weight=None):
+        warn_on_integer_id(self.parent, nbunch)
         if weight is not None:
             if self._is_single_node(nbunch):
                 if self.parent.backend.is_directed():
@@ -311,6 +326,7 @@ class NetworkXDialect(nx.Graph):
     def number_of_edges(self, u=None, v=None):
         if u is None and v is None:
             return self.parent.backend.get_edge_count()
+        warn_on_integer_id(self.parent, u, v)
         # Get the number of edges between u and v. because we don't support
         # multigraphs, this is 1 if there is an edge, 0 otherwise.
         return 1 if self.parent.backend.has_edge(u, v) else 0

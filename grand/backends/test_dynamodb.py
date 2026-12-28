@@ -1,5 +1,6 @@
 import importlib
 import sys
+import warnings
 from threading import Barrier, Lock
 from types import ModuleType
 from unittest.mock import Mock
@@ -29,6 +30,7 @@ from ._dynamodb import (  # noqa: E402
     _create_dynamo_table,
     _independent_batches,
 )
+from .. import Graph  # noqa: E402
 from ._edge_identity import edge_identity  # noqa: E402
 from .backend import InMemoryCachedBackend  # noqa: E402
 
@@ -86,6 +88,20 @@ def test_neighbor_metadata_is_keyed_by_text_but_accepts_integers(backend, node):
 
     assert list(neighbors) == ["13"]
     assert neighbors[13] == neighbors["13"] == {"weight": 2}
+
+
+def test_integer_ids_warn_through_networkx_only(backend):
+    backend._node_table.get_item.side_effect = lambda **_: {"Item": {"ID": "17"}}
+    graph = Graph(backend=backend)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert backend.has_node(17)
+        assert graph.nx.has_node("17")
+        assert caught == []
+        assert graph.nx.has_node(17) and graph.nx.has_node(17)
+
+    assert [warning.category for warning in caught] == [UserWarning]
 
 
 def test_edge_table_creation_adds_adjacency_indexes():
