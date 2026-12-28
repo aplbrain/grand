@@ -11,6 +11,7 @@ _INTERNAL_MODULES = {
     __name__,
     "grand.dialects",
     "grand.dialects._degree",
+    "grand.dialects._edges",
     "grand.backends._node_id",
     "_collections_abc",
     "collections.abc",

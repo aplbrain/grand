@@ -677,12 +677,15 @@ class SQLBackend(Backend):
             self._insert_missing_endpoints(endpoints)
             self._write_edges(edges)
 
-    def all_edges_as_iterable(self, include_metadata: bool = False) -> Generator:
+    def all_edges_as_iterable(
+        self, include_metadata: bool = False, *, order_by_id: bool = False
+    ) -> Generator:
         """
         Get a list of all edges in this graph, arbitrary sort.
 
         Arguments:
             include_metadata (bool: False): Whether to include edge metadata
+            order_by_id: Match the neighbor order used by adjacency queries.
 
         Returns:
             Generator: A generator of all edges (arbitrary sort)
@@ -697,6 +700,8 @@ class SQLBackend(Backend):
             columns.append(self._edge_table.c["_metadata"])
 
         sql = self._edge_table.select().with_only_columns(*columns)
+        if order_by_id:
+            sql = sql.order_by(self._edge_table.c[self._primary_key])
         return self._connection.execute(sql).fetchall()
 
     @staticmethod

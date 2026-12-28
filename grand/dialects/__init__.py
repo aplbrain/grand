@@ -6,12 +6,12 @@ if TYPE_CHECKING:
     from .. import Graph
 
 import networkx as nx
-from networkx.classes.reportviews import EdgeView, OutEdgeView
 from networkx.classes.coreviews import AdjacencyView, AtlasView
 
 from ._attributes import AttributeDict
 from ..backends._node_id import TextKeyDict
 from ._degree import GrandDegreeView
+from ._edges import EdgeView, InEdgeView, OutEdgeView
 from ._id_warning import warn_on_integer_id
 
 
@@ -52,6 +52,13 @@ class _GrandAdjacencyView(AdjacencyView):
     def __init__(self, parent_nx_dialect: "NetworkXDialect", pred_or_succ: str):
         self._parent = parent_nx_dialect.parent
         self._pred_or_succ = pred_or_succ
+
+    def __contains__(self, name):
+        # NetworkX checks membership here when normalizing an edge nbunch.
+        # An empty neighbor map does not distinguish a missing node from an isolate.
+        hash(name)
+        warn_on_integer_id(self._parent, name)
+        return self._parent.backend.has_node(name)
 
     def __getitem__(self, name):
         warn_on_integer_id(self._parent, name)
@@ -274,6 +281,14 @@ class NetworkXDialect(nx.Graph):
     def edges(self):
         view = OutEdgeView if self.is_directed() else EdgeView
         return view(self)
+
+    @property
+    def out_edges(self):
+        return self.edges
+
+    @property
+    def in_edges(self):
+        return InEdgeView(self) if self.is_directed() else self.edges
 
     def __len__(self):
         return self.parent.backend.get_node_count()
