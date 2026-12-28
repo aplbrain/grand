@@ -211,10 +211,12 @@ class SQLBackend(Backend):
             if self._transaction_depth:
                 yield
                 return
+            next_id = self._next_anonymous_id
             try:
                 yield
                 self._connection.commit()
             except BaseException:
+                self._next_anonymous_id = next_id
                 self._connection.rollback()
                 raise
 
@@ -224,6 +226,7 @@ class SQLBackend(Backend):
         with self._lock:
             self._ensure_open()
             outermost = self._transaction_depth == 0
+            next_id = self._next_anonymous_id
             self._transaction_depth += 1
             try:
                 yield self
@@ -231,6 +234,7 @@ class SQLBackend(Backend):
                     self._connection.commit()
             except BaseException:
                 if outermost:
+                    self._next_anonymous_id = next_id
                     self._connection.rollback()
                 raise
             finally:

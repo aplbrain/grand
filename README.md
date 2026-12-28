@@ -67,7 +67,7 @@ assert len(G.nx.nodes()) == 6
 assert len(G.igraph.vs) == 6
 ```
 
-`G.igraph.add_vertices(n)`, `G.networkit.addNode()` and `G.networkit.addNodes(n)` share an integer ID allocator. On an empty graph IDs start at 0. Existing IDs are skipped, so after deletions or named inserts you shouldn't assume the new IDs are consecutive. `addNode()` returns the new ID, `addNodes(n)` returns the last one, and `add_vertices(n)` returns `None`.
+`G.igraph.add_vertices(n)`, `G.networkit.addNode()` and `G.networkit.addNodes(n)` share an integer ID allocator. On a new graph IDs start at 0. Existing IDs are skipped, so after deletions or named inserts you shouldn't assume the new IDs are consecutive. `addNode()` returns the new ID, `addNodes(n)` returns the last one, and `add_vertices(n)` returns `None`.
 
 SQL and DynamoDB reserve each ID when they insert it. Both store IDs as text, so an existing `"1"` rules out `1`. Serialize writes to in-memory graphs. With Gremlin, use explicit IDs. Grand can't enforce uniqueness on the `__id` property across Gremlin stores, so anonymous insertion raises `NotImplementedError` before writing.
 

@@ -158,6 +158,21 @@ def test_sql_rollback_preserves_existing_nodes():
                 raise RuntimeError("rollback")
         assert list(store.all_nodes_as_iterable()) == ["0"]
         assert store.get_node_by_id(0) == {"keep": True}
+        assert Graph(store).networkit.addNode() == 1
+
+
+def test_sql_failed_bulk_insert_rolls_back_rows_and_numbering():
+    sql = pytest.importorskip("grand.backends._sqlbackend")
+    with sql.SQLBackend() as store:
+        store._connection.exec_driver_sql(
+            "CREATE TRIGGER reject_second BEFORE INSERT ON grand_Nodes "
+            "WHEN NEW.ID = '1' BEGIN SELECT RAISE(ABORT, 'refused'); END"
+        )
+        graph = Graph(store)
+        with pytest.raises(sql.sqlalchemy.exc.IntegrityError, match="refused"):
+            graph.networkit.addNodes(3)
+        assert graph.networkit.nodes() == []
+        assert graph.networkit.addNode() == 0
 
 
 def test_sql_legacy_replace_policy_cannot_overwrite_an_existing_node():
