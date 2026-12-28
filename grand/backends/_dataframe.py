@@ -1,9 +1,33 @@
 from typing import Hashable, Generator
 import time
 
+import numpy as np
 import pandas as pd
 
 from .backend import Backend
+
+
+def _is_null(value) -> bool:
+    return value is None or pd.api.types.is_scalar(value) and bool(pd.isna(value))
+
+
+def _fits(dtype, value) -> bool:
+    """Whether a column can hold this value without changing it or other values."""
+    if dtype == object:
+        return True
+    if dtype == np.float64:
+        if _is_null(value):
+            return True
+        if pd.api.types.is_integer(value):
+            try:
+                return int(float(value)) == value
+            except OverflowError:
+                return False
+    return not _is_null(value) and pd.Series([value]).dtype == dtype
+
+
+def _true_positions(mask: pd.Series):
+    return mask.to_numpy(dtype=bool, na_value=False).nonzero()[0].tolist()
 
 
 class DataFrameBackend(Backend):
@@ -64,6 +88,7 @@ class DataFrameBackend(Backend):
             node_df_id_column if node_df_id_column is not None else "id"
         )
         self._node_index = None
+        self._reset_edge_presence()
 
     def _node_row_dataframe(self, node_name: Hashable, metadata: dict) -> pd.DataFrame:
         index = pd.Index([node_name], name=self._node_df_id_column, tupleize_cols=False)
@@ -75,7 +100,6 @@ class DataFrameBackend(Backend):
     def _edge_row_dataframe(
         self, u: Hashable, v: Hashable, metadata: dict
     ) -> pd.DataFrame:
-        metadata = metadata or {}
         row = pd.DataFrame(
             [
                 {
@@ -210,60 +234,109 @@ class DataFrameBackend(Backend):
 
         """
 
-        if self._has_edge(u, v):
-            # Update the existing edge:
-            for k, m in metadata.items():
-                if self._directed:
-                    self._edge_df.loc[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                        & (self._edge_df[self._edge_df_target_column] == v),
-                        k,
-                    ] = m
-                else:
-                    # Check for the edge in both directions:
-                    self._edge_df.loc[
-                        (self._edge_df[self._edge_df_source_column] == u)
-                        & (self._edge_df[self._edge_df_target_column] == v),
-                        k,
-                    ] = m
-                    self._edge_df.loc[
-                        (self._edge_df[self._edge_df_source_column] == v)
-                        & (self._edge_df[self._edge_df_target_column] == u),
-                        k,
-                    ] = m
+        metadata = metadata or {}
+        positions = self._edge_positions(u, v)
+        if positions:
+            self._set_edge_attributes(positions, metadata)
         else:
-            self._edge_df = pd.concat(
-                [self._edge_df, self._edge_row_dataframe(u, v, metadata)],
-                ignore_index=True,
-                sort=False,
-            )
+            self._append_edge(u, v, metadata)
         self._node_index = None
         return (u, v)
 
-    def _has_edge(self, u: Hashable, v: Hashable) -> bool:
-        """
-        Return true if the edge exists in the graph.
+    def _edge_positions(self, u: Hashable, v: Hashable):
+        """Return the rows holding this edge, in either order if undirected."""
+        sources = self._edge_df[self._edge_df_source_column]
+        targets = self._edge_df[self._edge_df_target_column]
+        mask = (sources == u) & (targets == v)
+        if not self._directed:
+            mask |= (sources == v) & (targets == u)
+        return _true_positions(mask)
 
-        Arguments:
-            u (Hashable): The source node ID
-            v (Hashable): The target node ID
+    def _append_edge(self, u: Hashable, v: Hashable, metadata: dict):
+        row = self._edge_row_dataframe(u, v, metadata)
+        frame = self._edge_df
+        endpoints = (self._edge_df_source_column, self._edge_df_target_column)
+        # Give both sides one dtype so that joining them cannot change a value.
+        for key in dict.fromkeys([*frame, *metadata]):
+            known = key in frame and key in metadata
+            if key in endpoints or (known and frame[key].dtype == row[key].dtype):
+                continue
+            if key not in frame:
+                if frame.empty:
+                    frame[key] = row[key].iloc[:0]
+                else:
+                    self._sparse_columns.add(key)
+                    is_float = row[key].dtype == np.float64
+                    frame[key] = np.nan if is_float else None
+            value = metadata.get(key)
+            if key not in metadata:
+                self._sparse_columns.add(key)
+                # These have no null value and would be cast to fit one.
+                if frame[key].dtype.kind in "iub":
+                    frame[key] = frame[key].astype(object)
+            elif not _fits(frame[key].dtype, value):
+                frame[key] = frame[key].astype(object)
+            dtype = frame[key].dtype
+            if dtype != object and _is_null(value):
+                value = None
+            row[key] = pd.Series([value], index=row.index, dtype=dtype)
+        position = len(frame)
+        self._edge_df = pd.concat([frame, row], ignore_index=True, sort=False)
+        for key, value in metadata.items():
+            self._record_null([position], key, value)
 
-        Returns:
-            bool: True if the edge exists
+    def _set_edge_attributes(self, positions, metadata: dict):
+        """Write only the supplied attributes to the edge rows at these positions."""
+        frame = self._edge_df
+        for key, value in metadata.items():
+            if key not in frame:
+                frame[key] = None
+                self._sparse_columns.add(key)
+            elif not _fits(frame[key].dtype, value):
+                frame[key] = frame[key].astype(object)
+            column = frame.columns.get_loc(key)
+            is_float = frame[key].dtype == np.float64
+            cell = np.nan if is_float and _is_null(value) else value
+            for position in positions:
+                frame.iat[position, column] = cell
+            self._record_null(positions, key, value)
+
+    def _record_null(self, positions, key: Hashable, value):
+        """Remember a null the caller wrote, since absent fields are null cells too."""
+        if _is_null(value):
+            written = self._explicit_nulls.setdefault(key, {})
+            written.update(dict.fromkeys(positions, value))
+
+    def _reset_edge_presence(self):
         """
-        if self._directed:
-            return (
-                (self._edge_df[self._edge_df_source_column] == u)
-                & (self._edge_df[self._edge_df_target_column] == v)
-            ).any()
-        else:
-            return (
-                (self._edge_df[self._edge_df_source_column] == u)
-                & (self._edge_df[self._edge_df_target_column] == v)
-            ).any() or (
-                (self._edge_df[self._edge_df_source_column] == v)
-                & (self._edge_df[self._edge_df_target_column] == u)
-            ).any()
+        Treat every cell of the current edge table as supplied by the caller.
+
+        A table cannot say whether a null was written or left out, so its nulls
+        are kept. Only nulls that Grand adds to fill a gap count as absent.
+        """
+        self._imported_rows = len(self._edge_df)
+        self._imported_columns = set(self._edge_df.columns)
+        # Columns that may hold absent fields. Others need no scans on reads.
+        self._sparse_columns = set()
+        # {column: {row position: the null as written}}
+        self._explicit_nulls = {}
+
+    def __copy__(self):
+        # The record of absent fields only describes this object's edge table.
+        copied = object.__new__(type(self))
+        copied.__dict__.update(self.__dict__)
+        copied._edge_df = self._edge_df.copy()
+        copied._sparse_columns = set(self._sparse_columns)
+        copied._explicit_nulls = {
+            key: dict(written) for key, written in self._explicit_nulls.items()
+        }
+        return copied
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if "_explicit_nulls" not in state:
+            # Pickled by an older version, which did not record absent fields.
+            self._reset_edge_presence()
 
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Generator:
         """
@@ -279,20 +352,39 @@ class DataFrameBackend(Backend):
         source = self._edge_df_source_column
         target = self._edge_df_target_column
         if include_metadata:
-            for row in self._edge_records(self._edge_df, include_endpoints=True):
+            edges = self._edge_df
+            positions = range(len(edges))
+            for row in self._edge_records(edges, positions, include_endpoints=True):
                 yield row[source], row[target], row
         else:
             yield from zip(self._edge_df[source], self._edge_df[target])
 
-    def _edge_records(self, edges: pd.DataFrame, *, include_endpoints=False):
+    def _edge_records(self, edges, positions, *, include_endpoints=False):
         # iterrows() can cast integer node IDs to floats when an edge has a
         # floating-point weight. Tuples preserve each column's own values.
         columns = list(edges.columns)
-        for values in edges.itertuples(index=False, name=None):
+        explicit = self._explicit_nulls
+        gaps = []
+        for key in self._sparse_columns:
+            nulls = edges[key].isna()
+            if nulls.any():
+                imported = self._imported_rows if key in self._imported_columns else 0
+                gaps.append((key, nulls.tolist(), imported))
+
+        rows = edges.itertuples(index=False, name=None)
+        for i, (position, values) in enumerate(zip(positions, rows)):
             record = dict(zip(columns, values))
             if not include_endpoints:
                 record.pop(self._edge_df_source_column)
                 record.pop(self._edge_df_target_column)
+            # Recheck cells here, as an edge can be updated during iteration.
+            for key, nulls, imported in gaps:
+                if nulls[i] and position >= imported and _is_null(record[key]):
+                    if position not in explicit.get(key, ()):
+                        del record[key]
+            for key, written in explicit.items():
+                if position in written and _is_null(record.get(key, 0)):
+                    record[key] = written[position]
             yield record
 
     def _update_attributes(self, ids, changes):
@@ -317,19 +409,16 @@ class DataFrameBackend(Backend):
             pos = frame.index.get_loc(node)
         else:
             u, v = ids
-            frame = self._edge_df
             source, target = self._edge_df_source_column, self._edge_df_target_column
             if source in changes or target in changes:
                 raise ValueError("Cannot edit DataFrame endpoint columns as attributes")
-            mask = (frame[source] == u) & (frame[target] == v)
-            if not self._directed:
-                mask |= (frame[source] == v) & (frame[target] == u)
-            matches = mask.to_numpy(dtype=bool, na_value=False).nonzero()[0]
-            if len(matches) == 0:
+            matches = self._edge_positions(u, v)
+            if not matches:
                 raise KeyError(ids)
             if len(matches) > 1:
                 raise ValueError(f"Multiple edge rows for {ids!r}")
-            pos = matches[0]
+            self._set_edge_attributes(matches, changes)
+            return
 
         # Scalar assignment also handles lists and duplicate row labels.
         for key, value in changes.items():
@@ -371,12 +460,13 @@ class DataFrameBackend(Backend):
         """
         sources = self._edge_df[self._edge_df_source_column]
         targets = self._edge_df[self._edge_df_target_column]
-        matches = self._edge_df[(sources == u) & (targets == v)]
-        if matches.empty and not self._directed:
-            matches = self._edge_df[(sources == v) & (targets == u)]
-        if matches.empty:
+        matches = _true_positions((sources == u) & (targets == v))
+        if not matches and not self._directed:
+            matches = _true_positions((sources == v) & (targets == u))
+        if not matches:
             return None
-        return next(self._edge_records(matches))
+        matches = matches[:1]
+        return next(self._edge_records(self._edge_df.iloc[matches], matches))
 
     def get_node_neighbors(self, u: Hashable, include_metadata: bool = False):
         """Return downstream neighbors, optionally mapped to edge metadata."""
@@ -398,7 +488,8 @@ class DataFrameBackend(Backend):
         elif not include_metadata:
             return iter(self._edge_df.loc[mask, target])
 
-        edges = self._edge_df[mask]
+        positions = _true_positions(mask)
+        edges = self._edge_df.iloc[positions]
         if self._directed:
             neighbors = iter(edges[target])
         else:
@@ -407,7 +498,7 @@ class DataFrameBackend(Backend):
             )
 
         if include_metadata:
-            return dict(zip(neighbors, self._edge_records(edges)))
+            return dict(zip(neighbors, self._edge_records(edges, positions)))
         return neighbors
 
     def degree_counts(self, nodes=None, direction=None, weight=None):
@@ -455,6 +546,7 @@ class DataFrameBackend(Backend):
         self._node_index = None
         self._edge_df_source_column = source_column
         self._edge_df_target_column = target_column
+        self._reset_edge_presence()
 
         return {
             "edge_duration": time.time() - edge_tic,

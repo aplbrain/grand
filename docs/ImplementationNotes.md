@@ -29,10 +29,6 @@ endpoints](SQL-upgrades.md) before editing their attributes. DynamoDB,
 Gremlin and backends without attribute update support raise
 `NotImplementedError` on writes.
 
-With DataFrame and igraph, set a weight on every edge before running a
-weighted algorithm. Adding a weight column can leave other edges with
-null values that NetworkX treats differently from an absent weight.
-
 When a backend returns copies, the attribute dictionary is a snapshot.
 Top-level edits write just the supplied fields. Fetch the dictionary again
 to see changes made elsewhere. To change a nested value, assign the updated
@@ -59,3 +55,9 @@ Grand shows a `UserWarning` the first time you use an integer ID through `G.nx`,
 On the default `NetworkXBackend`, `G.nx` supports `remove_node`, `remove_nodes_from`, `remove_edge`, `remove_edges_from`, `clear_edges` and `clear`, with or without a cache. `SQLBackend` and `GremlinBackend` support only `remove_node` and `remove_nodes_from`. Anything else raises `NotImplementedError` and leaves the graph as it was.
 
 Backends can add support by defining a method with the same name.
+
+## Missing edge attributes
+
+Edges don't need to have the same attributes. If you add `A–B` with `weight=3` and `A–C` without a weight, `A–C` has no `weight` key, and NetworkX uses its default weight of 1. If you write `None` or `NaN` yourself, Grand keeps it.
+
+**Nulls in a DataFrame you import are kept as values.** A table can't show whether an empty cell means "no weight" or a null weight, so Grand leaves it alone, as `nx.from_pandas_edgelist` does. An empty weight can make weighted results `NaN`. To count those edges as 1, use `edges["weight"] = edges["weight"].fillna(1)` before importing.
