@@ -2,6 +2,7 @@ from contextlib import contextmanager
 from functools import cached_property
 from threading import RLock
 from typing import Hashable, Generator
+import sys
 import time
 import warnings
 
@@ -17,6 +18,17 @@ _DEFAULT_SQL_URL = "sqlite:///"
 _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
 _EDGE_LOOKUP_BATCH = 150  # Up to six parameters per undirected edge
+
+
+def _matches_sqlite_endpoint(stored, expected):
+    # SQLite bound NumPy integers as native-endian buffers in older graphs.
+    # Only compare against the exact, ordered v1 ID that selected this row.
+    if str(stored) == expected:
+        return True
+    if not isinstance(stored, bytes) or len(stored) not in (1, 2, 4, 8):
+        return False
+    number = int.from_bytes(stored, sys.byteorder, signed=expected.startswith("-"))
+    return str(number) == expected
 
 
 class _LockedConnection:
@@ -437,9 +449,10 @@ class SQLBackend(Backend):
         if len(pairs) == 1:
             u, v = next(iter(pairs))
             keys = {"forward_id": edge_identity(u, v)}
+            by_id = {keys["forward_id"]: (u, v)}
             if not self._directed:
                 keys["reverse_id"] = edge_identity(v, u)
-            ids = keys.values()
+                by_id[keys["reverse_id"]] = (v, u)
             rows = self._connection.execute(
                 self._single_edge_lookup, {"u": u, "v": v, **keys}
             )
@@ -447,7 +460,7 @@ class SQLBackend(Backend):
             orientations = set(pairs)
             if not self._directed:
                 orientations.update((v, u) for u, v in pairs)
-            ids = {edge_identity(u, v) for u, v in orientations}
+            by_id = {edge_identity(u, v): (u, v) for u, v in orientations}
             if self._engine.dialect.name in {
                 "sqlite",
                 "mysql",
@@ -460,19 +473,27 @@ class SQLBackend(Backend):
                     *[(source == u) & (target == v) for u, v in orientations]
                 )
             rows = self._connection.execute(
-                table.select().where(or_(pk.in_(ids), endpoints))
+                table.select().where(or_(pk.in_(by_id.keys()), endpoints))
             )
         existing = {}
         for row in rows.mappings():
             pair = self._edge_pair(row[source], row[target])
             # A case-insensitive collation can return additional endpoint pairs.
-            if pair not in pairs and row[pk] not in ids:
+            if pair not in pairs and row[pk] not in by_id:
                 continue
             if pair not in pairs or (
                 row[pk].startswith("v1_")
                 and row[pk] != edge_identity(row[source], row[target])
             ):
-                raise ValueError(f"Edge ID {row[pk]!r} has conflicting endpoints")
+                expected = by_id.get(row[pk])
+                if (
+                    expected is None
+                    or self._engine.dialect.name != "sqlite"
+                    or not _matches_sqlite_endpoint(row[source], expected[0])
+                    or not _matches_sqlite_endpoint(row[target], expected[1])
+                ):
+                    raise ValueError(f"Edge ID {row[pk]!r} has conflicting endpoints")
+                pair = self._edge_pair(*expected)
             if pair in existing:
                 raise ValueError(
                     f"Multiple edges for {pair!r} in {table.name}. Reconcile IDs "

@@ -5,6 +5,35 @@ original column names and `directed` setting when you reopen the graph. Grand
 checks the keys before creating any missing tables. It leaves existing tables
 and indexes in place.
 
+## Check SQLite for binary IDs before reopening
+
+With the default table and column names, run
+
+```sql
+SELECT hex("ID") FROM "grand_Nodes" WHERE typeof("ID") = 'blob';
+SELECT "ID", hex("Source"), hex("Target") FROM "grand_Edges"
+WHERE typeof("Source") = 'blob' OR typeof("Target") = 'blob';
+```
+
+Grand 0.7 and 0.8 could store NumPy integers as BLOBs in either table.
+If node IDs or the endpoints of `__A__B` edges are binary, reads can miss
+them and writes can create duplicates. Reconcile these rows on a copy before
+using Grand or copying the node table below. Use the original data to map
+both node IDs and endpoints to text. Check for collisions and preserve
+metadata. Neither a delimited edge ID nor `CAST(... AS TEXT)` reliably
+recovers the decimal IDs.
+
+Grand 0.8 could store binary endpoints even when the node IDs were text.
+Point reads and updates recognize NumPy integers when the ordered `v1_` key
+matches and each endpoint agrees with the requested ID. Integer buffers must
+match the decimal ID in native byte order at a width of 1, 2, 4 or 8 bytes.
+Reconcile other binary encodings, including floats and booleans, manually.
+
+Updates leave the stored endpoints untouched. Neighbor and degree queries
+and the SQL audits below can miss matches between BLOBs and text.
+`remove_node` can leave edges behind. Verify and convert the endpoints to
+text before using these operations.
+
 ## Check the edge ID width
 
 New edge IDs take 67 characters. SQLite accepts them in a `VARCHAR(64)` column
