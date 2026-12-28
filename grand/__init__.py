@@ -45,7 +45,7 @@ class Graph:
             ValueError: If the backend does not have the requested direction.
 
         """
-        self.backend = backend or _DEFAULT_BACKEND
+        self.backend = _DEFAULT_BACKEND if backend is None else backend
 
         # If you passed a class instead of an instance, instantiate it with
         # kwargs from the constructor:

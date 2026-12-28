@@ -104,7 +104,25 @@ def test_directed_none_requests_no_direction():
 
 
 def test_other_arguments_are_still_ignored_for_an_existing_backend():
-    assert Graph(DataFrameBackend(), edge_df_source_column="u").nx is not None
+    backend = DataFrameBackend(edge_df_source_column="source")
+    G = Graph(backend, edge_df_source_column="u")
+    assert G.backend is backend
+    G.nx.add_edge("A", "B")
+    assert "source" in backend._edge_df.columns
+    assert "u" not in backend._edge_df.columns
+
+
+def test_empty_backend_with_a_length_is_not_replaced():
+    class Sized(NetworkXBackend):
+        def __len__(self):
+            return self.get_node_count()
+
+    directed = Sized(directed=True)
+    for G in (Graph(directed), DiGraph(directed)):
+        assert G.backend is directed
+        assert G.nx.is_directed()
+    with pytest.raises(ValueError, match="was requested"):
+        DiGraph(Sized(directed=False))
 
 
 def test_digraph_rejects_directed_false_before_creating_a_backend():
