@@ -23,6 +23,9 @@ class Graph:
     networkit: NetworkitDialect
     igraph: IGraphDialect
 
+    # A class default, so graphs pickled by older versions still have it.
+    _warned_on_integer_id = False
+
     def __init__(self, backend: Optional[Backend] = None, **backend_kwargs: dict):
         """
         Create a new grand.Graph.

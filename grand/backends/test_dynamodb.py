@@ -1,5 +1,6 @@
 import importlib
 import sys
+import warnings
 from threading import Barrier, Lock
 from types import ModuleType
 from unittest.mock import Mock
@@ -31,6 +32,7 @@ from ._dynamodb import (  # noqa: E402
     _create_dynamo_table,
     _independent_batches,
 )
+from .. import Graph  # noqa: E402
 from ._edge_identity import edge_identity  # noqa: E402
 from .backend import InMemoryCachedBackend  # noqa: E402
 
@@ -69,6 +71,39 @@ def test_has_node_propagates_table_errors(backend):
 
     with pytest.raises(RuntimeError, match="DynamoDB unavailable"):
         backend.has_node("node")
+
+
+def test_get_node_by_id_uses_the_stored_text_id(backend):
+    backend._node_table.get_item.return_value = {"Item": {"ID": "17", "kind": "x"}}
+
+    assert backend.get_node_by_id(17) == {"kind": "x"}
+    backend._node_table.get_item.assert_called_once_with(Key={"ID": "17"})
+
+
+@pytest.mark.parametrize("node", [12, "12"])
+def test_neighbor_metadata_is_keyed_by_text_but_accepts_integers(backend, node):
+    backend._edge_table.query.return_value = {
+        "Items": [{"ID": "e", "Source": "12", "Target": "13", "weight": 2}]
+    }
+
+    neighbors = backend.get_node_neighbors(node, include_metadata=True)
+
+    assert list(neighbors) == ["13"]
+    assert neighbors[13] == neighbors["13"] == {"weight": 2}
+
+
+def test_integer_ids_warn_through_networkx_only(backend):
+    backend._node_table.get_item.side_effect = lambda **_: {"Item": {"ID": "17"}}
+    graph = Graph(backend=backend)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert backend.has_node(17)
+        assert graph.nx.has_node("17")
+        assert caught == []
+        assert graph.nx.has_node(17) and graph.nx.has_node(17)
+
+    assert [warning.category for warning in caught] == [UserWarning]
 
 
 def test_edge_table_creation_adds_adjacency_indexes():
@@ -331,19 +366,31 @@ def test_ingest_checks_endpoints_before_updating_a_legacy_id(dynamodb):
 
 
 @pytest.mark.parametrize("key", ["__1__2", edge_identity("1", "2")])
-def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb, key):
+@pytest.mark.parametrize("u,v", [(1, 2), (2, 1)])
+def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb, key, u, v):
     # v0.7 stored the original endpoint types on a table without indexes.
     table = _create_dynamo_table("legacy_edges", "key", dynamodb._resource)
     table.put_item(Item={"key": key, "Source": 1, "Target": 2, "keep": True})
-    graph = DynamoDBBackend(
-        dynamodb_url=None, primary_key="key", edge_table_name=table.name
+    options = dict(dynamodb_url=None, primary_key="key", edge_table_name=table.name)
+    with pytest.warns(RuntimeWarning, match="legacy_edges.*upgrade_edge_indexes"):
+        graph = DynamoDBBackend(**options)
+    with pytest.raises(ValueError, match=f"Source.*{key}"):
+        graph.upgrade_edge_indexes()
+    assert not graph._client.describe_table(TableName=table.name)["Table"].get(
+        "GlobalSecondaryIndexes"
     )
-    edges = pd.DataFrame({"src": [2], "dst": [1], "weight": [3]})
+
+    edges = pd.DataFrame({"src": [u], "dst": [v], "weight": [3]})
     graph.ingest_from_edgelist_dataframe(edges, "src", "dst")
     assert table.scan()["Items"] == [
         {"key": key, "Source": "1", "Target": "2", "keep": True, "weight": 3}
     ]
     assert set(graph.all_nodes_as_iterable()) == {"1", "2"}
+
+    graph.upgrade_edge_indexes()
+    reopened = DynamoDBBackend(**options)
+    assert list(reopened.get_node_neighbors("1")) == ["2"]
+    assert reopened.get_edge_by_id("1", "2") == {"keep": True, "weight": 3}
 
 
 def test_ingest_cannot_reassign_a_legacy_edge_after_reading_it(dynamodb, monkeypatch):

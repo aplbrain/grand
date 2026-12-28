@@ -13,6 +13,7 @@ from sqlalchemy import or_, func, Index
 
 from .backend import Backend
 from ._edge_identity import edge_identity
+from ._node_id import TextKeyDict
 
 _DEFAULT_SQL_URL = "sqlite:///"
 _DEFAULT_SQL_STR_LEN = 64
@@ -65,6 +66,8 @@ class SQLBackend(Backend):
     when parallel database operations are required.
 
     """
+
+    _stores_ids_as_text = True
 
     def __init__(
         self,
@@ -284,7 +287,10 @@ class SQLBackend(Backend):
             else:
                 self._connection.execute(
                     self._node_table.insert(),
-                    parameters={self._primary_key: node_name, "_metadata": metadata},
+                    parameters={
+                        self._primary_key: str(node_name),
+                        "_metadata": metadata,
+                    },
                 )
         return node_name
 
@@ -315,7 +321,7 @@ class SQLBackend(Backend):
     def add_nodes_from(self, nodes_for_adding, **attr):
         nodes = [
             {
-                self._primary_key: node,
+                self._primary_key: str(node),
                 "_metadata": {**attr, **metadata},
             }
             for node, metadata in nodes_for_adding
@@ -347,7 +353,10 @@ class SQLBackend(Backend):
         else:
             self._connection.execute(
                 self._node_table.insert(),
-                parameters={self._primary_key: node_name, "_metadata": metadata},
+                parameters={
+                    self._primary_key: str(node_name),
+                    "_metadata": metadata,
+                },
             )
 
     def remove_node(self, u: Hashable) -> None:
@@ -612,7 +621,7 @@ class SQLBackend(Backend):
                 metadata = {}
             else:
                 u, v, metadata = edge
-            endpoints.update((u, v))
+            endpoints.update((str(u), str(v)))
             edges.append((u, v, {**attr, **metadata}))
 
         with self.transaction():
@@ -718,14 +727,15 @@ class SQLBackend(Backend):
         res = [x._asdict() for x in res]
 
         if include_metadata:
-            return {
+            return TextKeyDict(
                 (
                     r[self._edge_source_key]
                     if r[self._edge_source_key] != str(u)
-                    else r[self._edge_target_key]
-                ): r["_metadata"]
+                    else r[self._edge_target_key],
+                    r["_metadata"],
+                )
                 for r in res
-            }
+            )
 
         return iter(
             [
@@ -772,14 +782,15 @@ class SQLBackend(Backend):
         res = [x._asdict() for x in res]
 
         if include_metadata:
-            return {
+            return TextKeyDict(
                 (
                     r[self._edge_source_key]
                     if r[self._edge_source_key] != str(u)
-                    else r[self._edge_target_key]
-                ): r["_metadata"]
+                    else r[self._edge_target_key],
+                    r["_metadata"],
+                )
                 for r in res
-            }
+            )
 
         return iter(
             [
@@ -856,9 +867,9 @@ class SQLBackend(Backend):
         if where_clause is not None:
             query = query.where(where_clause)
 
-        results = {r[0]: r[1] for r in self._connection.execute(query)}
+        results = TextKeyDict((r[0], r[1]) for r in self._connection.execute(query))
 
-        if nbunch and not isinstance(nbunch, (list, tuple)):
+        if nbunch is not None and not isinstance(nbunch, (list, tuple)):
             return results.get(nbunch, 0)
         return results
 
@@ -896,9 +907,9 @@ class SQLBackend(Backend):
         if where_clause is not None:
             query = query.where(where_clause)
 
-        results = {r[0]: r[1] for r in self._connection.execute(query)}
+        results = TextKeyDict((r[0], r[1]) for r in self._connection.execute(query))
 
-        if nbunch and not isinstance(nbunch, (list, tuple)):
+        if nbunch is not None and not isinstance(nbunch, (list, tuple)):
             return results.get(nbunch, 0)
         return results
 
@@ -951,15 +962,10 @@ class SQLBackend(Backend):
             self._write_edges(zip(sources, targets, edge_metadata))
             edge_toc = time.time() - edge_tic
             node_tic = time.time()
-            nodes = pd.unique(
-                pd.concat(
-                    [edgelist[source_column], edgelist[target_column]],
-                    ignore_index=True,
-                )
-            )
-            node_rows = [
-                {self._primary_key: str(node), "_metadata": {}} for node in nodes
-            ]
+            # Use the exact text stored on the edges. Concatenating the original
+            # columns could convert integer IDs to floats.
+            nodes = dict.fromkeys(sources + targets)
+            node_rows = [{self._primary_key: node, "_metadata": {}} for node in nodes]
             if node_rows:
                 insert = self._insert_or_ignore_node
                 if insert is None:

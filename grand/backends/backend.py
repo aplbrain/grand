@@ -15,6 +15,9 @@ class Backend(abc.ABC):
 
     """
 
+    # Whether node IDs are stored as str(node), whatever type they are given as.
+    _stores_ids_as_text = False
+
     def __init__(self, directed: bool = False):
         """
         Create a new Backend instance.
@@ -383,6 +386,7 @@ class InMemoryCachedBackend(CachedBackend):
 
         """
         self.backend = backend
+        self._stores_ids_as_text = getattr(backend, "_stores_ids_as_text", False)
         self._dirty_cache_on_write = dirty_cache_on_write
         self._uncacheable_methods = (
             uncacheable_methods or self._default_uncacheable_methods
