@@ -14,50 +14,69 @@ class DataFrameBackend(Backend):
         node_df: pd.DataFrame = None,
         edge_df_source_column: str = "Source",
         edge_df_target_column: str = "Target",
-        node_df_id_column: str = "id",
+        node_df_id_column: str | None = None,
     ):
         """
         Create a new DataFrame backend.
 
-        You must pass an edgelist. A nodelist is optional.
+        Nodes are the union of the edge endpoints and the explicit nodes
+        supplied in `node_df` or added with `add_node`. Input frames are
+        copied so later edits cannot invalidate the backend's node index.
 
         Arguments:
             edge_df (pd.DataFrame): An edgelist dataframe with one edge per row
             directed (bool: False): Whether the graph is directed
-            node_df (pd.DataFrame): A node metadata lookup
+            node_df (pd.DataFrame): A node metadata lookup with one row per ID
             edge_df_source_column (str): The name of the column in `edge_df` to
                 use as the source of edges
             edge_df_target_column (str): The name of the column in `edge_df` to
                 use as the target of edges
-            node_df_id_column (str): The name of the column in `node_df` to
-                use as the node ID
+            node_df_id_column (str): Column to use as the node ID. By default,
+                use the existing index, or the `id` column if the frame has
+                the default row index. Already indexed frames are accepted.
         """
         self._directed = directed
         self._edge_df = (
-            edge_df
+            edge_df.copy()
             if edge_df is not None
-            else pd.DataFrame(columns=[edge_df_source_column, edge_df_target_column])
+            else pd.DataFrame(
+                {edge_df_source_column: [], edge_df_target_column: []}, dtype=object
+            )
         )
-        self._node_df = node_df if node_df is not None else None
+        if node_df is not None:
+            if (
+                node_df_id_column is None
+                and node_df.index.name is None
+                and isinstance(node_df.index, pd.RangeIndex)
+                and node_df.index.equals(pd.RangeIndex(len(node_df)))
+            ):
+                node_df_id_column = "id"
+            if node_df_id_column is not None and node_df_id_column in node_df.columns:
+                node_df = node_df.set_index(node_df_id_column)
+            else:
+                node_df = node_df.copy()
+            if not node_df.index.is_unique:
+                raise ValueError("Node IDs must be unique")
+        self._node_df = node_df
         self._edge_df_source_column = edge_df_source_column
         self._edge_df_target_column = edge_df_target_column
-        self._node_df_id_column = node_df_id_column
+        self._node_df_id_column = (
+            node_df_id_column if node_df_id_column is not None else "id"
+        )
+        self._node_index = None
 
     def _node_row_dataframe(self, node_name: Hashable, metadata: dict) -> pd.DataFrame:
+        index = pd.Index([node_name], name=self._node_df_id_column, tupleize_cols=False)
+        # Keep mixed signed and unsigned IDs exact when appending a row.
+        if self._node_df is not None and index.dtype != self._node_df.index.dtype:
+            index = index.astype(object)
+        return pd.DataFrame([metadata or {}], index=index)
+
+    def _edge_row_dataframe(
+        self, u: Hashable, v: Hashable, metadata: dict
+    ) -> pd.DataFrame:
         metadata = metadata or {}
         row = pd.DataFrame(
-            [
-                {
-                    self._node_df_id_column: node_name,
-                    **metadata,
-                }
-            ]
-        )
-        return row.set_index(self._node_df_id_column)
-
-    def _edge_row_dataframe(self, u: Hashable, v: Hashable, metadata: dict) -> pd.DataFrame:
-        metadata = metadata or {}
-        return pd.DataFrame(
             [
                 {
                     self._edge_df_source_column: u,
@@ -66,6 +85,12 @@ class DataFrameBackend(Backend):
                 }
             ]
         )
+        # A new endpoint can also mix signed and unsigned IDs within a column.
+        for column in (self._edge_df_source_column, self._edge_df_target_column):
+            dtype = self._edge_df[column].dtype
+            if dtype != object and dtype != row[column].dtype:
+                row[column] = row[column].astype(object)
+        return row
 
     def is_directed(self) -> bool:
         """
@@ -102,22 +127,20 @@ class DataFrameBackend(Backend):
 
         """
 
-        # Add a new row to the nodes table:
         if self._node_df is None:
             self._node_df = self._node_row_dataframe(node_name, metadata)
+        elif node_name in self._node_df.index:
+            for k, v in (metadata or {}).items():
+                if k not in self._node_df:
+                    self._node_df[k] = None
+                self._node_df.at[node_name, k] = v
         else:
-            if self.has_node(node_name):
-                existing_metadata = self.get_node_by_id(node_name)
-                existing_metadata.update(metadata)
-                for k, v in existing_metadata.items():
-                    self._node_df.at[node_name, k] = v
-            else:
-                # Insert a new row:
-                self._node_df = pd.concat(
-                    [self._node_df, self._node_row_dataframe(node_name, metadata)],
-                    sort=False,
-                )
+            self._node_df = pd.concat(
+                [self._node_df, self._node_row_dataframe(node_name, metadata)],
+                sort=False,
+            )
 
+        self._node_index = None
         return node_name
 
     def all_nodes_as_iterable(self, include_metadata: bool = False):
@@ -132,30 +155,31 @@ class DataFrameBackend(Backend):
             Generator: A generator of all nodes (arbitrary sort)
 
         """
+        nodes = self._node_ids()
+        if not include_metadata:
+            return nodes.tolist()
+        metadata = self._node_df.to_dict("index") if self._node_df is not None else {}
+        return [(node_id, metadata.get(node_id, {})) for node_id in nodes]
+
+    def _node_ids(self) -> pd.Index:
+        if self._node_index is None:
+            self._node_index = self._build_node_index()
+        return self._node_index
+
+    def _build_node_index(self) -> pd.Index:
+        if self._edge_df.empty and self._node_df is not None:
+            return self._node_df.index
+        columns = [
+            self._edge_df[self._edge_df_source_column],
+            self._edge_df[self._edge_df_target_column],
+        ]
         if self._node_df is not None:
-            return [
-                (
-                    (
-                        node_id,
-                        row.to_dict(),
-                    )
-                    if include_metadata
-                    else node_id
-                )
-                for node_id, row in self._node_df.iterrows()
-            ]
-
-        nodes = self._edge_node_ids()
-        return [(node_id, {}) if include_metadata else node_id for node_id in nodes]
-
-    def _edge_node_ids(self):
-        sources = self._edge_df[self._edge_df_source_column]
-        targets = self._edge_df[self._edge_df_target_column]
+            columns.append(self._node_df.index.to_series())
         # Concatenating int64 and uint64 columns can round both to float64.
-        if sources.dtype != targets.dtype:
-            sources = sources.astype(object)
-            targets = targets.astype(object)
-        return pd.unique(pd.concat([sources, targets], ignore_index=True))
+        if any(column.dtype != columns[0].dtype for column in columns[1:]):
+            columns = [column.astype(object) for column in columns]
+        ids = pd.concat(columns, ignore_index=True)
+        return pd.Index(ids.unique(), dtype=ids.dtype)
 
     def has_node(self, u: Hashable) -> bool:
         """
@@ -167,12 +191,7 @@ class DataFrameBackend(Backend):
         Returns:
             bool: True if the node exists
         """
-        if self._node_df is not None:
-            return u in self._node_df.index
-
-        return u in self._edge_df[self._edge_df_source_column].values or u in (
-            self._edge_df[self._edge_df_target_column].values
-        )
+        return u in self._node_ids()
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
@@ -190,11 +209,6 @@ class DataFrameBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
-
-        if not self.has_node(u):
-            self.add_node(u, {})
-        if not self.has_node(v):
-            self.add_node(v, {})
 
         if self._has_edge(u, v):
             # Update the existing edge:
@@ -223,6 +237,7 @@ class DataFrameBackend(Backend):
                 ignore_index=True,
                 sort=False,
             )
+        self._node_index = None
         return (u, v)
 
     def _has_edge(self, u: Hashable, v: Hashable) -> bool:
@@ -291,11 +306,12 @@ class DataFrameBackend(Backend):
             dict: The metadata associated with this node
 
         """
-        if self._node_df is not None:
-            res = (self._node_df.loc[node_name]).to_dict()
-            return res.get(0, res)
-
-        return {}
+        if self._node_df is not None and node_name in self._node_df.index:
+            # Reading a whole row can cast large integers to floats.
+            return {key: self._node_df.at[node_name, key] for key in self._node_df}
+        if self.has_node(node_name):
+            return {}
+        raise KeyError(node_name)
 
     def get_edge_by_id(self, u: Hashable, v: Hashable):
         """
@@ -361,9 +377,7 @@ class DataFrameBackend(Backend):
             int: The count of nodes
 
         """
-        if self._node_df is not None:
-            return len(self._node_df)
-        return len(self._edge_node_ids())
+        return len(self._node_ids())
 
     def get_edge_count(self) -> int:
         """
@@ -382,13 +396,13 @@ class DataFrameBackend(Backend):
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
     ) -> dict:
         """
-        Ingest an edgelist from a Pandas DataFrame.
+        Replace the edges and their inferred endpoints with a copy of the
+        supplied edgelist, keeping explicit nodes.
 
         """
-        # Produce edge list:
-
         edge_tic = time.time()
-        self._edge_df = edgelist
+        self._edge_df = edgelist.copy()
+        self._node_index = None
         self._edge_df_source_column = source_column
         self._edge_df_target_column = target_column
 
