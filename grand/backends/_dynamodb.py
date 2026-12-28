@@ -19,7 +19,12 @@ _ITEM_LIMIT = 100
 _MAX_WORKERS = 8
 
 
-def _ingest_batches(edgelist, source, target):
+def _undirected_pair(u, v):
+    u, v = str(u), str(v)
+    return (u, v) if u <= v else (v, u)
+
+
+def _ingest_batches(edgelist, source, target, directed):
     """Budget one key per distinct edge and one per previously unseen endpoint."""
     seen = set()
     nodes = set()
@@ -28,7 +33,8 @@ def _ingest_batches(edgelist, source, target):
     for start in range(0, len(edgelist), _ITEM_LIMIT):
         batch = edgelist.iloc[start : start + _ITEM_LIMIT]
         for row in batch.to_dict("records"):
-            pair = str(row[source]), str(row[target])
+            u, v = str(row[source]), str(row[target])
+            pair = (u, v) if directed else _undirected_pair(u, v)
             new_nodes = set(pair) - seen
             size = len(edges) + len(nodes) + len(new_nodes) + int(pair not in edges)
             if size > _ITEM_LIMIT:
@@ -37,8 +43,10 @@ def _ingest_batches(edgelist, source, target):
                 edges = {}
             seen.update(new_nodes)
             nodes.update(new_nodes)
-            # A transaction can touch each item only once. Last row wins.
-            edges[pair] = {key: row[key] for key in fields}
+            # Keep the first orientation, but take attributes from the last row.
+            if pair in edges:
+                u, v, _ = edges[pair]
+            edges[pair] = u, v, {key: row[key] for key in fields}
     if edges:
         yield nodes, edges
 
@@ -65,13 +73,14 @@ def _independent_batches(batches):
         yield group
 
 
-def _set_attributes(attributes: dict) -> dict:
+def _set_attributes(attributes: dict, *, keep=()) -> dict:
     """Alias every field so reserved words and dots are literal attribute names."""
     assignments = []
     names = {}
     values = {}
     for i, (name, value) in enumerate(attributes.items()):
-        assignments.append(f"#k{i} = :v{i}")
+        value_ref = f"if_not_exists(#k{i}, :v{i})" if name in keep else f":v{i}"
+        assignments.append(f"#k{i} = {value_ref}")
         names[f"#k{i}"] = name
         values[f":v{i}"] = value
     return {
@@ -136,7 +145,12 @@ def _create_dynamo_table(
 
 class DynamoDBBackend(Backend):
     """
-    A graph datastore that uses DynamoDB for persistance and queries.
+    A graph datastore that uses DynamoDB for persistence and queries.
+
+    Use a consistent directed setting for each pair of tables, and upgrade all
+    writers together. Older writers can still create a reversed duplicate.
+    Undirected edges retain their first stored orientation. If both orientations
+    already exist, reconcile the two records before using that edge.
 
     """
 
@@ -286,10 +300,41 @@ class DynamoDBBackend(Backend):
     def _incident_edges(self, u: Hashable):
         outgoing = self._query_edges(_EDGE_SOURCE_INDEX, self._edge_source_key, u)
         incoming = self._query_edges(_EDGE_TARGET_INDEX, self._edge_target_key, u)
-        return {
-            edge[self._primary_key]: edge
-            for edge in [*outgoing, *incoming]
-        }.values()
+        return self._undirected_edges([*outgoing, *incoming]).values()
+
+    def _undirected_edges(self, items):
+        """Use one record per pair for point reads, writes, scans and indexes."""
+        pk = self._primary_key
+        source, target = self._edge_source_key, self._edge_target_key
+        edges = {}
+        for item in items:
+            u, v = str(item[source]), str(item[target])
+            pair = _undirected_pair(u, v)
+            previous = edges.get(pair)
+            if previous is None or previous[pk] == item[pk]:
+                edges[pair] = item  # A loop appears in both indexes.
+                continue
+            # An earlier import may have left a legacy copy alongside
+            # the current ID for exactly the same ordered endpoints.
+            legacy = f"__{u}__{v}"
+            if (
+                (str(previous[source]), str(previous[target])) == (u, v)
+                and legacy in (previous[pk], item[pk])
+            ):
+                current = item if previous[pk] == legacy else previous
+                if current[pk] in (edge_identity(u, v), edge_identity(*pair)):
+                    edges[pair] = current
+                    continue
+            raise ValueError(
+                f"Multiple edges for {pair!r} in {self._edge_table_name}. "
+                f"Reconcile records {previous[pk]!r} and {item[pk]!r} "
+                "before using this undirected edge."
+            )
+        return edges
+
+    def _all_edge_items(self):
+        items = self._scan_table(self._edge_table)
+        return items if self._directed else self._undirected_edges(items).values()
 
     def all_nodes_as_iterable(self, include_metadata: bool = False) -> Collection:
         """
@@ -331,6 +376,10 @@ class DynamoDBBackend(Backend):
         return "Item" in response
 
     def _edge_item(self, u: Hashable, v: Hashable):
+        if not self._directed:
+            pair = _undirected_pair(u, v)
+            _, items = self._undirected_keys((), [pair], include_metadata=True)
+            return items.get(pair)
         item = self._edge_table.get_item(
             Key={self._primary_key: edge_identity(u, v)}
         ).get("Item")
@@ -345,13 +394,28 @@ class DynamoDBBackend(Backend):
         for key in (self._primary_key, self._edge_source_key, self._edge_target_key):
             if key in metadata:
                 raise KeyError(f"'{key}' is reserved for the edge ID or endpoints")
+        if existing is not None and not self._directed:
+            # Preserve older records' order, converting numeric endpoints to text.
+            u, v = existing[self._edge_source_key], existing[self._edge_target_key]
         attributes = {
             self._edge_source_key: str(u),
             self._edge_target_key: str(v),
             **metadata,
         }
-        edge_id = existing[self._primary_key] if existing else edge_identity(u, v)
-        update = {"Key": {self._primary_key: edge_id}, **_set_attributes(attributes)}
+        keep = ()
+        if existing is not None:
+            edge_id = existing[self._primary_key]
+        elif self._directed:
+            edge_id = edge_identity(u, v)
+        else:
+            # Concurrent first writers use the same key. The first to commit
+            # supplies the orientation, even when the other saw no record.
+            edge_id = edge_identity(*_undirected_pair(u, v))
+            keep = (self._edge_source_key, self._edge_target_key)
+        update = {
+            "Key": {self._primary_key: edge_id},
+            **_set_attributes(attributes, keep=keep),
+        }
         if edge_id.startswith("__"):
             # The first two assignments are Source and Target. A colliding
             # legacy key may have changed owners since we read it. Compare
@@ -378,12 +442,15 @@ class DynamoDBBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
-        update = self._edge_update(u, v, metadata, self._edge_item(u, v))
-
-        if not self.has_node(u):
-            self.add_node(u, {})
-        if not self.has_node(v):
-            self.add_node(v, {})
+        if self._directed:
+            update = self._edge_update(u, v, metadata, self._edge_item(u, v))
+            missing = (node for node in (u, v) if not self.has_node(node))
+        else:
+            pair = _undirected_pair(u, v)
+            missing, items = self._undirected_keys(set(pair), [pair])
+            update = self._edge_update(u, v, metadata, items.get(pair))
+        for node in missing:
+            self.add_node(node, {})
 
         return self._edge_table.update_item(**update)
 
@@ -404,7 +471,7 @@ class DynamoDBBackend(Backend):
                 if include_metadata
                 else (edge[self._edge_source_key], edge[self._edge_target_key])
             )
-            for edge in self._scan_table(self._edge_table)
+            for edge in self._all_edge_items()
         ]
 
     def get_node_by_id(self, node_name: Hashable):
@@ -437,8 +504,6 @@ class DynamoDBBackend(Backend):
 
         """
         item = self._edge_item(u, v)
-        if item is None and not self._directed:
-            item = self._edge_item(v, u)
         if item is None:
             raise KeyError(f"Edge {u}-{v} not found.")
         item.pop(self._primary_key)
@@ -558,15 +623,10 @@ class DynamoDBBackend(Backend):
         ]
 
     def get_edge_count(self) -> int:
-        """
-        Get an integer count of the number of edges in this graph.
+        """Return DynamoDB's approximate physical item count.
 
-        Arguments:
-            None
-
-        Returns:
-            int: The count of edges
-
+        This can lag writes and includes shadowed legacy rows. Use
+        `len(all_edges_as_iterable())` to count logical edges from a scan.
         """
         return self._client.describe_table(TableName=self._edge_table_name)["Table"][
             "ItemCount"
@@ -577,25 +637,17 @@ class DynamoDBBackend(Backend):
             return self.degree(nbunch)
 
         requested = None if nbunch is None else list(nbunch)
-        degrees = {} if requested is None else {node: 0 for node in requested}
-        requested_by_id = (
-            None if requested is None else {str(node): node for node in requested}
-        )
-        for edge in self._scan_table(self._edge_table):
-            source = edge[self._edge_source_key]
-            target = edge[self._edge_target_key]
-            if requested_by_id is None:
+        degrees = {} if requested is None else {str(node): 0 for node in requested}
+        for edge in self._all_edge_items():
+            source = str(edge[self._edge_source_key])
+            target = str(edge[self._edge_target_key])
+            if requested is None or source in degrees:
                 degrees[source] = degrees.get(source, 0) + 1
-                if self._directed or target != source:
-                    degrees[target] = degrees.get(target, 0) + 1
-                continue
-            if source in requested_by_id:
-                node = requested_by_id[source]
-                degrees[node] += 1
-            if target in requested_by_id and (self._directed or target != source):
-                node = requested_by_id[target]
-                degrees[node] += 1
-        return degrees
+            if (self._directed or target != source) and (
+                requested is None or target in degrees
+            ):
+                degrees[target] = degrees.get(target, 0) + 1
+        return degrees if requested is None else {n: degrees[str(n)] for n in requested}
 
     def in_degrees(self, nbunch=None) -> Collection:
         if not self._directed:
@@ -642,19 +694,62 @@ class DynamoDBBackend(Backend):
                 return
         raise RuntimeError("DynamoDB did not return all requested graph keys")
 
-    def _key_request(self, keys, *fields):
-        """Read only the primary key and any requested endpoint fields."""
+    def _key_request(self, keys, *fields, include_metadata=False):
+        """Project only keys and endpoint fields unless fetching metadata."""
         pk = self._primary_key
-        names = {f"#k{i}": field for i, field in enumerate((pk, *fields))}
-        return {
+        request = {
             "Keys": [{pk: {"S": key}} for key in keys],
             "ConsistentRead": True,
-            "ProjectionExpression": ", ".join(names),
-            "ExpressionAttributeNames": names,
         }
+        if not include_metadata:
+            names = {f"#k{i}": field for i, field in enumerate((pk, *fields))}
+            request["ProjectionExpression"] = ", ".join(names)
+            request["ExpressionAttributeNames"] = names
+        return request
+
+    def _undirected_keys(self, nodes, pairs, *, include_metadata=False):
+        """Find both orders of current and legacy IDs without relying on indexes."""
+        pk = self._primary_key
+        source, target = self._edge_source_key, self._edge_target_key
+        ordered = set(pairs)
+        ordered.update((v, u) for u, v in pairs)
+        current = {edge_identity(u, v): _undirected_pair(u, v) for u, v in ordered}
+        legacy = {f"__{u}__{v}" for u, v in ordered}
+        keys = list(current) + [key for key in legacy if len(key.encode()) <= 2048]
+        missing = set(nodes)
+        items = []
+        deserialize = TypeDeserializer().deserialize
+        # A single write batch can require several reads of up to 100 keys.
+        while keys:
+            requests = {}
+            limit = _ITEM_LIMIT - len(nodes)
+            if nodes:
+                requests[self._node_table_name] = self._key_request(nodes)
+                nodes = ()
+            requests[self._edge_table_name] = self._key_request(
+                keys[:limit], source, target, include_metadata=include_metadata
+            )
+            keys = keys[limit:]
+            for result in self._batch_get_items(requests):
+                for node in result.get(self._node_table_name, []):
+                    missing.discard(node[pk]["S"])
+                for raw in result.get(self._edge_table_name, []):
+                    item = deserialize({"M": raw})
+                    u, v = str(item[source]), str(item[target])
+                    if item[pk] in current:
+                        if current[item[pk]] != _undirected_pair(u, v):
+                            raise ValueError(
+                                f"Edge ID {item[pk]!r} has conflicting endpoints"
+                            )
+                    elif (u, v) not in ordered or item[pk] != f"__{u}__{v}":
+                        continue  # Unrelated edge with a colliding legacy ID.
+                    items.append(item)
+        return missing, self._undirected_edges(items)
 
     def _batch_keys(self, nodes, edges):
         """Find missing nodes and resolve legacy edge IDs without reading metadata."""
+        if not self._directed:
+            return self._undirected_keys(nodes, edges)
         pk = self._primary_key
         source, target = self._edge_source_key, self._edge_target_key
         # A transaction can update or create an edge without reading it.
@@ -689,7 +784,7 @@ class DynamoDBBackend(Backend):
                     del matches[item[pk]["S"]]
         return missing, dict(matches.values())
 
-    def _write_batch(self, missing, edges, legacy):
+    def _write_batch(self, missing, edges, existing):
         # Guard against a concurrent node creation between the read and write.
         writes = [
             {"Put": {"TableName": self._node_table_name, **self._new_node({"S": node})}}
@@ -698,8 +793,8 @@ class DynamoDBBackend(Backend):
         # Use the low-level client for concurrent requests. Boto3 resources
         # aren't safe to share between threads.
         serialize = TypeSerializer().serialize
-        for (u, v), attrs in edges.items():
-            update = self._edge_update(u, v, attrs, legacy.get((u, v)))
+        for pair, (u, v, attrs) in edges.items():
+            update = self._edge_update(u, v, attrs, existing.get(pair))
             for field in ("Key", "ExpressionAttributeValues"):
                 update[field] = {
                     key: serialize(value) for key, value in update[field].items()
@@ -722,12 +817,12 @@ class DynamoDBBackend(Backend):
             mid = len(pairs) // 2
             left = dict(pairs[:mid])
             endpoints = {node for pair in left for node in pair}
-            self._write_batch(missing & endpoints, left, legacy)
-            self._write_batch(missing - endpoints, dict(pairs[mid:]), legacy)
+            self._write_batch(missing & endpoints, left, existing)
+            self._write_batch(missing - endpoints, dict(pairs[mid:]), existing)
 
     def _ingest_batch(self, nodes, edges):
-        missing, legacy = self._batch_keys(nodes, edges)
-        self._write_batch(missing, edges, legacy)
+        missing, existing = self._batch_keys(nodes, edges)
+        self._write_batch(missing, edges, existing)
 
     def ingest_from_edgelist_dataframe(
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
@@ -741,7 +836,7 @@ class DynamoDBBackend(Backend):
         """
         tic = time.time()
         node_count = 0
-        batches = _ingest_batches(edgelist, source_column, target_column)
+        batches = _ingest_batches(edgelist, source_column, target_column, self._directed)
         with ThreadPoolExecutor(max_workers=_MAX_WORKERS) as workers:
             for group in _independent_batches(batches):
                 if len(group) == 1:

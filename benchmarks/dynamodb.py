@@ -17,10 +17,10 @@ def new_graph(monkeypatch, request):
     port = int(os.environ["DYNAMODB_LOCAL_PORT"])
     monkeypatch.setenv("AWS_DEFAULT_REGION", "us-east-1")
 
-    def create():
+    def create(*, directed=True):
         prefix = f"grand_bench_{uuid4().hex}"
         graph = DynamoDBBackend(
-            directed=True,
+            directed=directed,
             dynamodb_url=f"http://127.0.0.1:{port}",
             aws_access_key_id="local",
             aws_secret_access_key="local",
@@ -74,3 +74,27 @@ def test_dynamodb_high_degree_neighbors(benchmark, new_graph, edgelist):
         lambda: list(graph.get_node_neighbors("hub")), warmup_rounds=10, rounds=100
     )
     assert sorted(neighbors) == sorted(edgelist["target"])
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["fresh", "reverse"])
+def test_dynamodb_undirected_ingest(benchmark, new_graph, edgelist, reverse):
+    def setup():
+        graph = new_graph(directed=False)
+        if reverse:
+            graph.ingest_from_edgelist_dataframe(
+                edgelist.assign(weight=-1, keep=True), "target", "source"
+            )
+        return (graph,), {}
+
+    def ingest(graph):
+        graph.ingest_from_edgelist_dataframe(edgelist, "source", "target")
+
+    def check(graph):
+        assert graph.get_edge_count() == len(edgelist)
+        last = edgelist.iloc[-1]
+        edge = graph.get_edge_by_id(last.target, last.source)
+        assert edge["weight"] == int(last.weight)
+        if reverse:
+            assert edge["keep"] is True
+
+    benchmark.pedantic(ingest, setup=setup, teardown=check, warmup_rounds=2, rounds=10)
