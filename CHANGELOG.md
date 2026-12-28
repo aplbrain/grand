@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## Unreleased
+
+-   Listing all edges through NetworkX on SQL now reads the graph in bulk.
+    The first result waits for the full read, which uses more memory. Pass
+    nodes to `G.nx.edges(nodes)` to read only their adjacency.
+-   Directed DynamoDB edge lookups now check Grand's current and legacy
+    keys. If your table contains custom edge IDs, [reconcile them before
+    writing](docs/DynamoDB-upgrades.md#before-you-start). Adding the same
+    edge under a generated key can create a duplicate.
+
 ## **0.8.0** (July 28, 2026)
 
 -   Backends:

@@ -1,10 +1,10 @@
 # Reopening a DynamoDB graph from Grand 0.7
 
 Grand 0.7 created edge tables without the two global secondary indexes used
-for traversal. Opening an existing table uses
-`DescribeTable`. Grand warns if either index is missing, incompatible or still
-building. Operations that need an unavailable index raise an error. You can
-still inspect the table and repair items using their primary keys.
+for traversal. On open, Grand uses `DescribeTable` and warns if either index
+is missing, incompatible or still building. Operations that need an unavailable
+index raise an error. You can still inspect the table and repair items using
+their primary keys.
 
 ## Before you start
 
@@ -14,11 +14,15 @@ setting. Grand creates missing tables for new graphs, so verify that both
 tables already exist. The default endpoint
 is `http://localhost:4566`.
 
-For a directed edge from `A` to `B`, Grand looks up the current key first
-and then the legacy key `__A__B` on a miss. Both are strongly consistent
-reads. If you supplied your own edge IDs or imported a column that overwrote
-the primary key, reconcile those records before writing. A record under a
-different key can appear in a neighbor list while a direct lookup misses it.
+For a directed edge from `A` to `B`, Grand looks up the current key first.
+On a miss, Grand requires a working source index before it checks the legacy
+key `__A__B`. Both key reads are strongly consistent.
+
+If you supplied your own edge IDs or imported a column that overwrote the
+primary key, reconcile those records before writing. An edge with a custom ID
+can appear in a neighbor list even when a direct lookup misses it. Calling
+`add_edge` for that pair can create a second row. The index upgrade leaves
+existing IDs unchanged.
 
 Plan for a full, strongly consistent scan of the edge table on **each explicit
 upgrade**, even when both indexes exist. The scan reads the ID, `Source` and
