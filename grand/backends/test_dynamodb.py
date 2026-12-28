@@ -1,6 +1,6 @@
 import importlib
 import sys
-from threading import Barrier
+from threading import Barrier, Lock
 from types import ModuleType
 from unittest.mock import Mock
 
@@ -395,6 +395,32 @@ def test_batches_keep_repeated_edges_in_order_even_for_known_endpoints():
         [first, independent],
         [last],
     ]
+
+
+def test_independent_batches_reach_the_write_step_together(dynamodb, monkeypatch):
+    edges = pd.DataFrame({"src": ["a", "c", "e"], "dst": ["b", "d", "f"]})
+    client = dynamodb._client
+    read, write = client.batch_get_item, client.transact_write_items
+    ready = Barrier(3, timeout=5)
+    # Moto's in-memory tables aren't thread-safe. Serialize only the mock I/O.
+    lock = Lock()
+
+    def read_keys(**kwargs):
+        with lock:
+            return read(**kwargs)
+
+    def write_edges(**kwargs):
+        ready.wait()
+        with lock:
+            return write(**kwargs)
+
+    monkeypatch.setattr("grand.backends._dynamodb._ITEM_LIMIT", 3)
+    monkeypatch.setattr(client, "batch_get_item", read_keys)
+    monkeypatch.setattr(client, "transact_write_items", write_edges)
+    result = dynamodb.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert result["node_count"] == 6
+    assert set(dynamodb.all_nodes_as_iterable()) == set("abcdef")
+    assert set(dynamodb.all_edges_as_iterable()) == {("a", "b"), ("c", "d"), ("e", "f")}
 
 
 def test_failed_batch_stops_dependent_edges_and_waits_for_peers(dynamodb, monkeypatch):
