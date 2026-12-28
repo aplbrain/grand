@@ -65,6 +65,9 @@ INTEGER_USES = {
     "successors": lambda G: G.successors(12),
     "predecessors": lambda G: G.predecessors(13),
     "degree": lambda G: G.degree(12),
+    "degree index": lambda G: G.degree[12],
+    "in degree index": lambda G: G.in_degree[13],
+    "out degree index": lambda G: G.out_degree[12],
     "in_degree": lambda G: G.in_degree(13),
     "out_degree": lambda G: G.out_degree(12),
     "weighted degree": lambda G: G.degree(12, weight="weight"),
@@ -107,6 +110,15 @@ def test_warnings_as_errors_stop_retried_writes(graph):
             with pytest.raises(UserWarning, match=MESSAGE):
                 graph.nx.add_edge(20, 21)
     assert not graph.backend.has_node(20)
+
+
+def test_warnings_as_errors_stop_retried_degree_lookups(graph):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(UserWarning, match=MESSAGE):
+            graph.nx.degree(12)
+        with pytest.raises(UserWarning, match=MESSAGE):
+            graph.nx.degree[12]
 
 
 def test_other_ids_and_iteration_are_quiet(graph, caught):

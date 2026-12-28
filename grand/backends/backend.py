@@ -261,6 +261,34 @@ class Backend(abc.ABC):
         """
         return len([i for i in self.all_edges_as_iterable()])
 
+    def _node_key(self, node: Hashable) -> Hashable:
+        """Return the ID used for this node in bulk results."""
+        return str(node) if self._stores_ids_as_text else node
+
+    def existing_node_keys(self, keys):
+        """Return the subset of stored IDs that exist in this graph."""
+        return set(keys).intersection(self.all_nodes_as_iterable())
+
+    def degree_counts(self, nodes=None, direction=None, weight=None):
+        """Count incident edge ends in one pass, including both ends of loops.
+
+        Use stored node IDs. None selects all nodes. Results may omit zeroes.
+        """
+        edges = self.all_edges_as_iterable(include_metadata=weight is not None)
+        return self._count_degrees(edges, nodes, direction, weight)
+
+    @staticmethod
+    def _count_degrees(edges, nodes, direction, weight):
+        counts = {} if nodes is None else dict.fromkeys(nodes, 0)
+        for edge in edges:
+            u, v = edge[:2]
+            value = 1 if weight is None else edge[2].get(weight, 1)
+            if direction != "in" and (nodes is None or u in counts):
+                counts[u] = counts.get(u, 0) + value
+            if direction != "out" and (nodes is None or v in counts):
+                counts[v] = counts.get(v, 0) + value
+        return counts
+
     def degree(self, u: Hashable) -> int:
         """
         Get the degree of a node.

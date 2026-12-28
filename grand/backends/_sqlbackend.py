@@ -19,6 +19,15 @@ _DEFAULT_SQL_URL = "sqlite:///"
 _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
 _EDGE_LOOKUP_BATCH = 150  # Up to six parameters per undirected edge
+_DEGREE_BATCH = 450  # A weighted lookup can bind each ID once per endpoint.
+
+
+def _degree_batches(nodes):
+    if nodes is None:
+        yield None
+    else:
+        for start in range(0, len(nodes), _DEGREE_BATCH):
+            yield nodes[start : start + _DEGREE_BATCH]
 
 
 def _matches_sqlite_endpoint(stored, expected):
@@ -832,6 +841,45 @@ class SQLBackend(Backend):
         return self._connection.execute(
             select(func.count()).select_from(self._edge_table)
         ).scalar()
+
+    def existing_node_keys(self, keys):
+        pk = self._node_table.c[self._primary_key]
+        known = set()
+        for batch in _degree_batches(keys):
+            query = select(pk).where(pk.in_(batch))
+            known.update(self._connection.execute(query).scalars())
+        return known
+
+    def degree_counts(self, nodes=None, direction=None, weight=None):
+        counts = {}
+        for batch in _degree_batches(nodes):
+            counts.update(self._degree_counts(batch, direction, weight))
+        return counts
+
+    def _degree_counts(self, nodes, direction, weight):
+        if weight is not None:
+            source = self._edge_table.c[self._edge_source_key]
+            target = self._edge_table.c[self._edge_target_key]
+            query = select(source, target, self._edge_table.c["_metadata"])
+            if nodes is not None:
+                if direction == "in":
+                    query = query.where(target.in_(nodes))
+                elif direction == "out":
+                    query = query.where(source.in_(nodes))
+                else:
+                    query = query.where(or_(source.in_(nodes), target.in_(nodes)))
+            with self._lock:
+                edges = self._connection.execute(query)
+                return self._count_degrees(edges, nodes, direction, weight)
+        if not self._directed:
+            return self._undirected_degrees(nodes)
+        if direction == "out":
+            return self.out_degrees(nodes)
+        counts = self.in_degrees(nodes)
+        if direction != "in":
+            for node, value in self.out_degrees(nodes).items():
+                counts[node] = counts.get(node, 0) + value
+        return counts
 
     def out_degrees(self, nbunch=None):
         """

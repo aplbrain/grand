@@ -366,6 +366,12 @@ class DataFrameBackend(Backend):
             return dict(zip(neighbors, self._edge_records(edges)))
         return neighbors
 
+    def degree_counts(self, nodes=None, direction=None, weight=None):
+        # Edgelist rows include endpoint columns that are absent from adjacency.
+        if weight in (self._edge_df_source_column, self._edge_df_target_column):
+            weight = None
+        return super().degree_counts(nodes, direction, weight)
+
     def get_node_count(self) -> int:
         """
         Get an integer count of the number of nodes in this graph.

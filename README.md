@@ -70,10 +70,22 @@ assert len(G.igraph.vs) == 6
 You should be able to use the "dialect" objects the same way you'd use a real graph from the constituent libraries. For example, here is a NetworkX algorithm running on NetworkX graphs alongside Grand graphs:
 
 ```python
+import grand
 import networkx as nx
 
-nx.algorithms.isomorphism.GraphMatcher(networkxGraph, grandGraph.nx)
+networkxGraph = nx.Graph()
+grandGraph = grand.Graph()
+for graph in (networkxGraph, grandGraph.nx):
+    graph.add_edge("aa", "bb")
+matcher = nx.algorithms.isomorphism.GraphMatcher(networkxGraph, grandGraph.nx)
+assert matcher.is_isomorphic()
 ```
+
+As in NetworkX, `G.nx.degree`, `G.nx.in_degree` and `G.nx.out_degree` are
+live views. Use `G.nx.degree[node]` or `G.nx.degree(node)` for one node.
+Iterating over `G.nx.degree()` now yields `(node, degree)` pairs. For a
+dictionary snapshot, including `.keys()` or key membership, use
+`dict(G.nx.degree())`.
 
 Here is an example of using Networkit, a highly performant graph library, and attaching node/edge attributes, which are not supported by the library by default:
 

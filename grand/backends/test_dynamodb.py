@@ -219,6 +219,22 @@ def test_directed_bulk_in_and_out_degrees_scan_once(backend):
     backend._edge_table.query.assert_not_called()
 
 
+def test_degree_uses_only_edge_attributes_as_weights(backend):
+    backend._directed = False
+    edge = {"ID": "loop", "Source": "2", "Target": "2", "weight": 3}
+    backend._node_table.get_item.return_value = {"Item": {"ID": "2"}}
+    backend._node_table.scan.return_value = {"Items": [{"ID": "2"}]}
+    backend._edge_table.query.side_effect = lambda **kw: {"Items": [edge.copy()]}
+    backend._edge_table.scan.return_value = {"Items": [edge]}
+    graph = Graph(backend).nx
+    with pytest.warns(UserWarning, match="stores node IDs as strings"):
+        assert graph.degree(2, weight="weight") == 6
+    for attr, expected in [("weight", 6), ("ID", 2), ("Source", 2), ("Target", 2)]:
+        assert graph.degree(2, weight=attr) == expected
+        assert graph.degree("2", weight=attr) == expected
+        assert dict(graph.degree(weight=attr)) == {"2": expected}
+
+
 def test_directed_all_degrees_scan_once(backend):
     backend._edge_table.scan.return_value = {
         "Items": [{"ID": "ab", "Source": "A", "Target": "B"}]

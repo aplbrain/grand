@@ -191,6 +191,19 @@ class NetworkXBackend(Backend):
             return self._nx_graph.pred[u]
         return self._nx_graph.predecessors(u)
 
+    def existing_node_keys(self, keys):
+        return {key for key in keys if key in self._nx_graph}
+
+    def degree_counts(self, nodes=None, direction=None, weight=None):
+        graph = self._nx_graph
+        view = graph.degree
+        if direction == "in":
+            view = graph.in_degree
+        elif direction == "out":
+            view = graph.out_degree
+        # A tuple of IDs could itself be a node.
+        return dict(view(None if nodes is None else list(nodes), weight=weight))
+
     def get_node_count(self) -> int:
         """
         Get an integer count of the number of nodes in this graph.

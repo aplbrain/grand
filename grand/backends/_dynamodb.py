@@ -669,6 +669,18 @@ class DynamoDBBackend(Backend):
             "ItemCount"
         ]
 
+    def degree_counts(self, nodes=None, direction=None, weight=None):
+        # The table scan includes keys that are absent from edge attributes.
+        if weight in (self._primary_key, self._edge_source_key, self._edge_target_key):
+            weight = None
+        if weight is not None or not self._directed:
+            return super().degree_counts(nodes, direction, weight)
+        if direction == "in":
+            return self.in_degrees(nodes)
+        if direction == "out":
+            return self.out_degrees(nodes)
+        return self.degrees(nodes)
+
     def degrees(self, nbunch=None) -> Collection:
         if nbunch is not None and not isinstance(nbunch, (list, tuple)):
             return self.degree(nbunch)
