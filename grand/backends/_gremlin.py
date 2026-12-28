@@ -44,6 +44,7 @@ class GremlinBackend(Backend):
             directed: Gremlin graphs are always directed.
             graph_id: Optional partition name for reads and writes. Reuse it
                 to reopen the same graph. Untagged data stays outside the graph.
+                Without it, the backend uses only untagged data.
 
         Returns:
             None
@@ -68,6 +69,25 @@ class GremlinBackend(Backend):
                     read_partitions=[graph_id],
                 )
             )
+
+    def _own(self, traversal, label: str = NODE_NAME):
+        # PartitionStrategy checks the graph ID. The label leaves out older data
+        # that uses GRAPH_ID as ordinary metadata. Without a graph_id, leave out
+        # everything that belongs to a scoped graph.
+        if self._graph_id is None:
+            return traversal.has_not(GRAPH_ID)
+        return traversal.has_label(label)
+
+    def _node(self, name: Hashable):
+        return self._own(self._g.V()).has(ID, name)
+
+    def _incident(self, edges):
+        # Leave out edges that lead to another graph.
+        return self._own(edges, EDGE_NAME).where(self._own(__.otherV()))
+
+    def _edge(self, u: Hashable, v: Hashable):
+        edges = self._own(self._node(u).outE(), EDGE_NAME).as_("e")
+        return self._own(edges.inV()).has(ID, v).select("e")
 
     def is_directed(self) -> bool:
         """
@@ -100,9 +120,10 @@ class GremlinBackend(Backend):
             raise KeyError(f"{GRAPH_ID} is reserved for the graph ID")
         if self.has_node(node_name):
             # Retrieve the existing node; we will update the props.
-            v = self._g.V().has(ID, node_name)
+            v = self._node(node_name)
         else:
-            v = self._g.addV().property(ID, node_name)
+            label = [] if self._graph_id is None else [NODE_NAME]
+            v = self._g.addV(*label).property(ID, node_name)
         for key, val in metadata.items():
             v = v.property(key, val)
         return v.toList()[0]
@@ -120,7 +141,7 @@ class GremlinBackend(Backend):
         """
         try:
             return _node_to_metadata(
-                self._g.V().has(ID, node_name).valueMap(True).toList()[0]
+                self._node(node_name).valueMap(True).toList()[0]
             )
         except IndexError as e:
             raise KeyError() from e
@@ -153,10 +174,7 @@ class GremlinBackend(Backend):
             dict: The metadata associated with this node
 
         """
-        vertices = self._source.V().has(ID, node_name)
-        if self._graph_id is None:
-            return vertices.has_not(GRAPH_ID).drop().to_list()
-        return self._drop_scoped_vertices(vertices)
+        return self._drop_vertices(self._source.V().has(ID, node_name))
 
     def all_nodes_as_iterable(self, include_metadata: bool = False) -> Collection:
         """
@@ -174,11 +192,11 @@ class GremlinBackend(Backend):
             return iter(
                 [
                     {n[ID][0]: _node_to_metadata(n)}
-                    for n in self._g.V().valueMap(True).toList()
+                    for n in self._own(self._g.V()).valueMap(True).toList()
                 ]
             )
         else:
-            return iter([n[ID] for n in self._g.V().project(ID).by(ID).toList()])
+            return iter([n[ID] for n in self._own(self._g.V()).project(ID).by(ID).toList()])
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
@@ -200,18 +218,17 @@ class GremlinBackend(Backend):
             raise KeyError(f"{GRAPH_ID} is reserved for the graph ID")
         try:
             self.get_edge_by_id(u, v)
-            e = self._g.V().has(ID, u).outE().as_("e").inV().has(ID, v).select("e")
+            e = self._edge(u, v)
         except KeyError:
             if not self.has_node(u):
                 self.add_node(u, {})
             if not self.has_node(v):
                 self.add_node(v, {})
             e = (
-                self._g.V()
-                .has(ID, u)
+                self._node(u)
                 .addE(EDGE_NAME)
                 .as_("e")
-                .to(__.V().has(ID, v))
+                .to(self._own(__.V()).has(ID, v))
                 .select("e")
             )
         for key, val in metadata.items():
@@ -234,8 +251,7 @@ class GremlinBackend(Backend):
                 [
                     (e["source"], e["target"], _node_to_metadata(e["properties"]))
                     for e in (
-                        self._g.V()
-                        .outE()
+                        self._incident(self._own(self._g.V()).outE())
                         .project("target", "source", "properties")
                         .by(__.inV().values(ID))
                         .by(__.outV().values(ID))
@@ -247,8 +263,7 @@ class GremlinBackend(Backend):
         return iter(
             [
                 (e["source"], e["target"])
-                for e in self._g.V()
-                .outE()
+                for e in self._incident(self._own(self._g.V()).outE())
                 .project("target", "source")
                 .by(__.inV().values(ID))
                 .by(__.outV().values(ID))
@@ -268,17 +283,7 @@ class GremlinBackend(Backend):
             dict: Metadata associated with this edge
 
         """
-        properties = (
-            self._g.V()
-            .has(ID, u)
-            .outE()
-            .as_("e")
-            .inV()
-            .has(ID, v)
-            .select("e")
-            .valueMap()
-            .toList()
-        )
+        properties = self._edge(u, v).valueMap().toList()
         if not properties:
             raise KeyError((u, v))
         return _node_to_metadata(properties[0])
@@ -300,9 +305,7 @@ class GremlinBackend(Backend):
             return {
                 e["target"]: _node_to_metadata(e["properties"])
                 for e in (
-                    self._g.V()
-                    .has(ID, u)
-                    .outE()
+                    self._incident(self._node(u).outE())
                     .project("target", "source", "properties")
                     .by(__.inV().values(ID))
                     .by(__.outV().values(ID))
@@ -310,7 +313,7 @@ class GremlinBackend(Backend):
                     .toList()
                 )
             }
-        return self._g.V().has(ID, u).out().values(ID).toList()
+        return self._incident(self._node(u).outE()).otherV().values(ID).toList()
 
     def get_node_predecessors(
         self, u: Hashable, include_metadata: bool = False
@@ -329,9 +332,7 @@ class GremlinBackend(Backend):
             return {
                 e["source"]: _node_to_metadata(e["properties"])
                 for e in (
-                    self._g.V()
-                    .has(ID, u)
-                    .inE()
+                    self._incident(self._node(u).inE())
                     .project("target", "source", "properties")
                     .by(__.inV().values(ID))
                     .by(__.outV().values(ID))
@@ -339,7 +340,7 @@ class GremlinBackend(Backend):
                     .toList()
                 )
             }
-        return self._g.V().has(ID, u).in_().values(ID).toList()
+        return self._incident(self._node(u).inE()).otherV().values(ID).toList()
 
     def get_node_count(self) -> int:
         """
@@ -352,7 +353,7 @@ class GremlinBackend(Backend):
             int: The count of nodes
 
         """
-        return self._g.V().count().toList()[0]
+        return self._own(self._g.V()).count().toList()[0]
 
     def get_edge_count(self) -> int:
         """
@@ -365,24 +366,29 @@ class GremlinBackend(Backend):
             int: The count of edges
 
         """
-        return self._g.E().count().toList()[0]
+        return self._incident(self._own(self._g.V()).outE()).count().toList()[0]
 
-    def _drop_scoped_vertices(self, vertices):
+    def _drop_vertices(self, vertices):
         # Dropping a vertex also drops every incident edge. Check the original
         # source because PartitionStrategy can hide edges from another graph.
         graph_id = self._graph_id
-        vertices = vertices.has(GRAPH_ID, graph_id).has(ID)
-        owned_edge = (
-            __.has_label(EDGE_NAME)
-            .has(GRAPH_ID, graph_id)
-            .other_v()
-            .has(GRAPH_ID, graph_id)
-            .has(ID)
-        )
-        shared = __.or_(
-            __.values(GRAPH_ID).is_(P.neq(graph_id)),
-            __.both_e().not_(owned_edge),
-        )
+        if graph_id is None:
+            vertices = vertices.has_not(GRAPH_ID)
+            shared = __.both_e().or_(__.has(GRAPH_ID), __.other_v().has(GRAPH_ID))
+        else:
+            vertices = vertices.has_label(NODE_NAME).has(GRAPH_ID, graph_id).has(ID)
+            owned_edge = (
+                __.has_label(EDGE_NAME)
+                .has(GRAPH_ID, graph_id)
+                .other_v()
+                .has_label(NODE_NAME)
+                .has(GRAPH_ID, graph_id)
+                .has(ID)
+            )
+            shared = __.or_(
+                __.values(GRAPH_ID).is_(P.neq(graph_id)),
+                __.both_e().not_(owned_edge),
+            )
         if vertices.clone().where(shared).limit(1).has_next():
             raise ValueError("Cannot delete vertices shared with another graph")
         # Keep the guard on the mutation as well as the preflight check.
@@ -394,4 +400,4 @@ class GremlinBackend(Backend):
             return
         if self._graph_id is None:
             raise ValueError("Gremlin teardown requires a graph_id")
-        self._drop_scoped_vertices(self._source.V())
+        self._drop_vertices(self._source.V())
