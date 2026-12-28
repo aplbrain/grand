@@ -1,5 +1,6 @@
 import importlib
 import sys
+import warnings
 from threading import Barrier, Lock
 from types import ModuleType
 from unittest.mock import Mock
@@ -29,6 +30,7 @@ from ._dynamodb import (  # noqa: E402
     _create_dynamo_table,
     _independent_batches,
 )
+from .. import Graph  # noqa: E402
 from ._edge_identity import edge_identity  # noqa: E402
 from .backend import InMemoryCachedBackend  # noqa: E402
 
@@ -67,6 +69,39 @@ def test_has_node_propagates_table_errors(backend):
 
     with pytest.raises(RuntimeError, match="DynamoDB unavailable"):
         backend.has_node("node")
+
+
+def test_get_node_by_id_uses_the_stored_text_id(backend):
+    backend._node_table.get_item.return_value = {"Item": {"ID": "17", "kind": "x"}}
+
+    assert backend.get_node_by_id(17) == {"kind": "x"}
+    backend._node_table.get_item.assert_called_once_with(Key={"ID": "17"})
+
+
+@pytest.mark.parametrize("node", [12, "12"])
+def test_neighbor_metadata_is_keyed_by_text_but_accepts_integers(backend, node):
+    backend._edge_table.query.return_value = {
+        "Items": [{"ID": "e", "Source": "12", "Target": "13", "weight": 2}]
+    }
+
+    neighbors = backend.get_node_neighbors(node, include_metadata=True)
+
+    assert list(neighbors) == ["13"]
+    assert neighbors[13] == neighbors["13"] == {"weight": 2}
+
+
+def test_integer_ids_warn_through_networkx_only(backend):
+    backend._node_table.get_item.side_effect = lambda **_: {"Item": {"ID": "17"}}
+    graph = Graph(backend=backend)
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        assert backend.has_node(17)
+        assert graph.nx.has_node("17")
+        assert caught == []
+        assert graph.nx.has_node(17) and graph.nx.has_node(17)
+
+    assert [warning.category for warning in caught] == [UserWarning]
 
 
 def test_edge_table_creation_adds_adjacency_indexes():
