@@ -41,7 +41,8 @@ class GremlinBackend(Backend):
         Arguments:
             graph: Gremlin traversal source. For scoped graphs this must expose
                 all incident edges, including edges outside the partition.
-            directed: Gremlin graphs are always directed.
+            directed: Gremlin graphs are always directed. False raises a
+                ValueError.
             graph_id: Optional partition name for reads and writes. Reuse it
                 to reopen the same graph. Untagged data stays outside the graph.
                 Without it, the backend uses only untagged data.
@@ -50,6 +51,8 @@ class GremlinBackend(Backend):
             None
 
         """
+        if directed is not None and not directed:
+            raise ValueError("GremlinBackend does not support undirected graphs")
         self._source = graph
         self._graph_id = graph_id
         self._g = graph
