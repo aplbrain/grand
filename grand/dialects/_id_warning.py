@@ -3,9 +3,9 @@ import sys
 import warnings
 
 _MESSAGE = (
-    "This backend stores node IDs as strings. Integer IDs work for direct lookups "
-    "but may produce incorrect results in NetworkX algorithms. Use string IDs for "
-    "consistent behavior."
+    "This backend stores node IDs as strings by default. Integer IDs work for "
+    "direct lookups but may produce incorrect results in NetworkX algorithms. "
+    "Use the IDs returned by G.nodes, usually strings."
 )
 _INTERNAL_MODULES = {
     __name__,
@@ -26,8 +26,8 @@ def warn_on_integer_id(graph, *nodes):
         return
     for node in nodes:
         if isinstance(node, Integral) and not isinstance(node, bool):
-            graph._warned_on_integer_id = True
             warnings.warn(_MESSAGE, UserWarning, stacklevel=_caller_stacklevel())
+            graph._warned_on_integer_id = True
             return
 
 

@@ -100,6 +100,15 @@ def test_each_graph_warns_separately(caught):
     assert len(caught) == 2
 
 
+def test_warnings_as_errors_stop_retried_writes(graph):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        for _ in range(2):
+            with pytest.raises(UserWarning, match=MESSAGE):
+                graph.nx.add_edge(20, 21)
+    assert not graph.backend.has_node(20)
+
+
 def test_other_ids_and_iteration_are_quiet(graph, caught):
     G = graph.nx
     for node in ("12", "text", True, np.bool_(True), 1.5, None, ("a", 1)):
