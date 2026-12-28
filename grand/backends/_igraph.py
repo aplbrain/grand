@@ -37,6 +37,27 @@ class IGraphBackend(Backend):
         self._ig = Graph(directed=self._directed)
         self._node_ids_by_name = {}
         self._edge_ids_by_key = {}
+        # igraph fills absent attributes with None. {edge ID: keys set to None}
+        self._explicit_nones = {}
+
+    def __setstate__(self, state):
+        # Graphs pickled by older versions did not record explicit nulls.
+        self.__dict__.update({"_explicit_nones": {}, **state})
+
+    def _record_nones(self, edge_id: int, metadata: dict):
+        """Remember None values the caller wrote to an edge."""
+        keys = [key for key, value in metadata.items() if value is None]
+        if keys:
+            self._explicit_nones.setdefault(edge_id, set()).update(keys)
+
+    def _edge_attributes(self, edge) -> dict:
+        """Return an edge's attributes without the ones igraph filled in."""
+        explicit = self._explicit_nones.get(edge.index, ())
+        return {
+            key: value
+            for key, value in edge.attributes().items()
+            if value is not None or key in explicit
+        }
 
     def _edge_key(self, u: Hashable, v: Hashable):
         if self._directed:
@@ -62,6 +83,8 @@ class IGraphBackend(Backend):
         else:
             item = self._ig.es[self._edge_ids_by_key[self._edge_key(*ids)]]
         item.update_attributes(changes)
+        if len(ids) == 2:
+            self._record_nones(item.index, changes)
 
     def is_directed(self) -> bool:
         """
@@ -165,7 +188,9 @@ class IGraphBackend(Backend):
         edge_key = self._edge_key(u, v)
 
         if edge_key in self._edge_ids_by_key:
-            self._ig.es[self._edge_ids_by_key[edge_key]].update_attributes(metadata)
+            edge_id = self._edge_ids_by_key[edge_key]
+            self._ig.es[edge_id].update_attributes(metadata)
+            self._record_nones(edge_id, metadata)
             return
         if not self.has_node(u):
             self.add_node(u, {})
@@ -177,7 +202,8 @@ class IGraphBackend(Backend):
             target=self._node_ids_by_name[v],
             **metadata,
         )
-        self._edge_ids_by_key[edge_key] = self._ig.ecount() - 1
+        self._edge_ids_by_key[edge_key] = new_edge.index
+        self._record_nones(new_edge.index, metadata)
         return new_edge
 
     def all_edges_as_iterable(self, include_metadata: bool = False) -> Collection:
@@ -193,7 +219,11 @@ class IGraphBackend(Backend):
         """
         if include_metadata:
             for e in self._ig.es:
-                yield (e.source_vertex["name"], e.target_vertex["name"], e.attributes())
+                yield (
+                    e.source_vertex["name"],
+                    e.target_vertex["name"],
+                    self._edge_attributes(e),
+                )
         else:
             for e in self._ig.es:
                 yield e.source_vertex["name"], e.target_vertex["name"]
@@ -216,7 +246,7 @@ class IGraphBackend(Backend):
         edge_id = self._edge_ids_by_key.get(self._edge_key(u, v))
         if edge_id is None:
             raise IndexError(f"The edge ({u}, {v}) is not in the graph.")
-        return self._ig.es[edge_id].attributes()
+        return self._edge_attributes(self._ig.es[edge_id])
 
     def get_node_successors(
         self, u: Hashable, include_metadata: bool = False
