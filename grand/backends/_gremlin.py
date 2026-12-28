@@ -5,16 +5,21 @@ https://tinkerpop.apache.org/docs/current/reference/
 from typing import Hashable, Collection
 
 from gremlin_python.process.graph_traversal import __, GraphTraversalSource
+from gremlin_python.process.strategies import PartitionStrategy, SubgraphStrategy
+from gremlin_python.process.traversal import P
 
 from .backend import Backend
 
 ID = "__id"
 EDGE_NAME = "__edge"
 NODE_NAME = "__node"
+GRAPH_ID = "__grand_graph_id"
 
 
 def _node_to_metadata(n):
-    return {k if isinstance(k, str) else k.name: v for k, v in n.items()}
+    return {
+        k if isinstance(k, str) else k.name: v for k, v in n.items() if k != GRAPH_ID
+    }
 
 
 class GremlinBackend(Backend):
@@ -23,18 +28,46 @@ class GremlinBackend(Backend):
 
     """
 
-    def __init__(self, graph: GraphTraversalSource, directed: bool = True):
+    def __init__(
+        self,
+        graph: GraphTraversalSource,
+        directed: bool = True,
+        *,
+        graph_id: str | None = None,
+    ):
         """
         Create a new Backend instance wrapping a Gremlin endpoint.
 
         Arguments:
-            directed (bool: False): Whether to make the backend graph directed
+            graph: Gremlin traversal source. For scoped graphs this must expose
+                all incident edges, including edges outside the partition.
+            directed: Gremlin graphs are always directed.
+            graph_id: Optional partition name for reads and writes. Reuse it
+                to reopen the same graph. Untagged data stays outside the graph.
 
         Returns:
             None
 
         """
+        self._source = graph
+        self._graph_id = graph_id
         self._g = graph
+        if graph_id is not None:
+            if not isinstance(graph_id, str) or not graph_id.strip():
+                raise ValueError("graph_id must be a nonempty string")
+            # A filtered source could hide an edge that drop() would delete.
+            for step, *args in graph.bytecode.source_instructions:
+                if step == "withStrategies" and any(
+                    isinstance(s, (PartitionStrategy, SubgraphStrategy)) for s in args
+                ):
+                    raise ValueError("graph_id requires an unfiltered traversal source")
+            self._g = graph.with_strategies(
+                PartitionStrategy(
+                    partition_key=GRAPH_ID,
+                    write_partition=graph_id,
+                    read_partitions=[graph_id],
+                )
+            )
 
     def is_directed(self) -> bool:
         """
@@ -63,6 +96,8 @@ class GremlinBackend(Backend):
             Hashable: The ID of this node, as inserted
 
         """
+        if GRAPH_ID in metadata:
+            raise KeyError(f"{GRAPH_ID} is reserved for the graph ID")
         if self.has_node(node_name):
             # Retrieve the existing node; we will update the props.
             v = self._g.V().has(ID, node_name)
@@ -118,7 +153,10 @@ class GremlinBackend(Backend):
             dict: The metadata associated with this node
 
         """
-        return self._g.V().has(ID, node_name).drop().toList()
+        vertices = self._source.V().has(ID, node_name)
+        if self._graph_id is None:
+            return vertices.has_not(GRAPH_ID).drop().to_list()
+        return self._drop_scoped_vertices(vertices)
 
     def all_nodes_as_iterable(self, include_metadata: bool = False) -> Collection:
         """
@@ -158,6 +196,8 @@ class GremlinBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
+        if GRAPH_ID in metadata:
+            raise KeyError(f"{GRAPH_ID} is reserved for the graph ID")
         try:
             self.get_edge_by_id(u, v)
             e = self._g.V().has(ID, u).outE().as_("e").inV().has(ID, v).select("e")
@@ -327,5 +367,31 @@ class GremlinBackend(Backend):
         """
         return self._g.E().count().toList()[0]
 
-    def teardown(self) -> None:
-        self._g.V().drop().toList()
+    def _drop_scoped_vertices(self, vertices):
+        # Dropping a vertex also drops every incident edge. Check the original
+        # source because PartitionStrategy can hide edges from another graph.
+        graph_id = self._graph_id
+        vertices = vertices.has(GRAPH_ID, graph_id).has(ID)
+        owned_edge = (
+            __.has_label(EDGE_NAME)
+            .has(GRAPH_ID, graph_id)
+            .other_v()
+            .has(GRAPH_ID, graph_id)
+            .has(ID)
+        )
+        shared = __.or_(
+            __.values(GRAPH_ID).is_(P.neq(graph_id)),
+            __.both_e().not_(owned_edge),
+        )
+        if vertices.clone().where(shared).limit(1).has_next():
+            raise ValueError("Cannot delete vertices shared with another graph")
+        # Keep the guard on the mutation as well as the preflight check.
+        return vertices.not_(shared).drop().to_list()
+
+    def teardown(self, yes_i_am_sure: bool = False) -> None:
+        """Delete this graph only with an explicit graph_id and confirmation."""
+        if yes_i_am_sure is not True:
+            return
+        if self._graph_id is None:
+            raise ValueError("Gremlin teardown requires a graph_id")
+        self._drop_scoped_vertices(self._source.V())
