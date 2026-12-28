@@ -269,18 +269,16 @@ class NetworkitBackend(Backend):
             Generator
 
         """
+        # iterInNeighbors can crash in native code on undirected graphs.
+        if not self.is_directed():
+            return self.get_node_neighbors(u, include_metadata)
+
         my_id = self._names.get_id(u)
         if include_metadata:
             val = {}
             for vid in self._nk_graph.iterInNeighbors(my_id):
                 v = self._names.get_name(vid)
-                if self.is_directed():
-                    val[v] = self._meta.get_edge(v, u)
-                else:
-                    try:
-                        val[v] = self._meta.get_edge(u, v)
-                    except KeyError:
-                        val[v] = self._meta.get_edge(v, u)
+                val[v] = self._meta.get_edge(v, u)
             return val
 
         return iter(

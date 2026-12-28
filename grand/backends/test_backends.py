@@ -1,5 +1,8 @@
 from contextlib import nullcontext
 from numbers import Integral
+from pathlib import Path
+import subprocess
+import sys
 
 import pytest
 import os
@@ -333,8 +336,6 @@ class TestBackend:
 
     def test_undirected_predecessors_match_neighbors(self, backend):
         backend, kwargs = backend
-        if _CAN_IMPORT_NETWORKIT and backend is NetworkitBackend:
-            pytest.skip("Networkit undirected predecessors can crash in native code")
         xfail_backend(
             backend,
             NetworkXBackend,
@@ -516,6 +517,37 @@ def test_networkit_node_metadata_failure_rolls_back_physical_node():
 
     assert backend.get_node_count() == 0
     assert not backend.has_node("A")
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("include_metadata", [False, True])
+@pytest.mark.parametrize("directed", [False, True])
+def test_networkit_predecessors_in_subprocess(directed, include_metadata):
+    # A native crash would take down pytest, so run each case in its own process.
+    script = f"""
+from grand.backends import NetworkitBackend
+
+backend = NetworkitBackend(directed={directed})
+backend.add_edge("a", "b", {{"weight": 1}})
+backend.add_edge("c", "a", {{"weight": 2}})
+predecessors = backend.get_node_predecessors("a", include_metadata={include_metadata})
+expected = {{"c": {{"weight": 2}}}}
+if not {directed}:
+    expected["b"] = {{"weight": 1}}
+if {include_metadata}:
+    assert predecessors == expected, predecessors
+else:
+    predecessors = list(predecessors)
+    assert sorted(predecessors) == sorted(expected), predecessors
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[2],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert result.returncode == 0, (result.returncode, result.stderr)
 
 
 @pytest.mark.benchmark
