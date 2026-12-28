@@ -76,6 +76,21 @@ def test_dynamodb_high_degree_neighbors(benchmark, new_graph, edgelist):
     assert sorted(neighbors) == sorted(edgelist["target"])
 
 
+def test_dynamodb_add_edges_from_hub(benchmark, new_graph):
+    def setup():
+        return (new_graph(),), {}
+
+    def insert(graph):
+        for i in range(50):
+            graph.add_edge("hub", str(i), {"weight": i})
+
+    def check(graph):
+        assert graph.get_edge_count() == 50
+        assert graph.get_edge_by_id("hub", "49")["weight"] == 49
+
+    benchmark.pedantic(insert, setup=setup, teardown=check, warmup_rounds=2, rounds=10)
+
+
 @pytest.mark.parametrize("reverse", [False, True], ids=["fresh", "reverse"])
 def test_dynamodb_undirected_ingest(benchmark, new_graph, edgelist, reverse):
     def setup():
