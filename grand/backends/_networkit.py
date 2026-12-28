@@ -7,6 +7,23 @@ from .backend import Backend
 from .metadatastore import MetadataStore, DictMetadataStore, NodeNameManager
 
 
+def _separate_shared_records(records) -> None:
+    """Give each edge its own dict. Both orientations of an edge may share one."""
+    if not isinstance(records, dict):
+        return
+    owners, copies = {}, {}
+    for key, record in records.items():
+        if not isinstance(record, dict):
+            continue
+        owner = owners.setdefault(id(record), key)
+        if owner is key:
+            continue
+        # Node names may not be comparable, but they are hashable.
+        edge = frozenset(key) if isinstance(key, tuple) else key
+        if edge != (frozenset(owner) if isinstance(owner, tuple) else owner):
+            records[key] = copies.setdefault((id(record), edge), dict(record))
+
+
 class NetworkitBackend(Backend):
     """
     Networkit doesn't support metadata or named nodes, so all node names and
@@ -27,6 +44,10 @@ class NetworkitBackend(Backend):
     https://networkit.github.io/dev-docs/python_api/graph.html
 
     """
+
+    # What _check_store() last checked. Older pickles do not have these.
+    _checked_source = None
+    _checked_graph = None
 
     def __init__(self, directed: bool = False, metadata_store: MetadataStore = None):
         """
@@ -139,6 +160,103 @@ class NetworkitBackend(Backend):
         """
         return u in self._names
 
+    # New metadata records of undirected edges are keyed in Networkit ID order,
+    # because node names may not be comparable. Older versions used the order of
+    # each write, so a record may be the other way around, or an edge may have
+    # one for each orientation. _check_store() combines those once. After that,
+    # the record in ID order is the only one read, if there is one.
+
+    def _check_store(self):
+        """
+        Prepare the edge records of a new, supplied or restored store. Return
+        them if they can be used directly, or None for a store that has its own
+        edge methods.
+        """
+        store = self._meta
+        records = None
+        if (
+            isinstance(store, DictMetadataStore)
+            and type(store).get_edge is DictMetadataStore.get_edge
+            and type(store).add_edge is DictMetadataStore.add_edge
+        ):
+            records = store.edata
+        source = store if records is None else records
+        if (
+            source is not self._checked_source
+            or self._nk_graph is not self._checked_graph
+        ):
+            if isinstance(store, DictMetadataStore):
+                _separate_shared_records(getattr(store, "edata", None))
+            for x, y in self._nk_graph.iterEdges():
+                u, v = self._names.get_name(min(x, y)), self._names.get_name(max(x, y))
+                current, reverse = self._stored_edge(u, v), self._stored_edge(v, u)
+                if current is not None and reverse is not None and x != y:
+                    combined = {**reverse, **current}
+                    store.add_edge(u, v, combined)
+                    if records is not None:
+                        del records[(v, u)]
+                    elif reverse is not current:
+                        # Custom stores cannot remove a record, so update both.
+                        # Copy, since a store may keep the dict that it is given.
+                        store.add_edge(v, u, dict(combined))
+            self._checked_source, self._checked_graph = source, self._nk_graph
+        return records
+
+    def _stored_edge(self, u: Hashable, v: Hashable):
+        try:
+            return self._meta.get_edge(u, v)
+        except (KeyError, IndexError):
+            return None
+
+    def _get_edge_metadata(
+        self, u: Hashable, v: Hashable, x: int, y: int, records: dict | None
+    ) -> dict:
+        """
+        Get the metadata of the edge between nodes u and v, with Networkit IDs
+        x and y. `records` is the result of _check_store().
+        """
+        if self._directed:
+            return self._meta.get_edge(u, v)
+        if x > y:
+            u, v = v, u
+        current = self._stored_edge(u, v) if records is None else records.get((u, v))
+        return self._meta.get_edge(v, u) if current is None else current
+
+    def _add_edge_metadata(
+        self, u: Hashable, v: Hashable, x: int, y: int, metadata: dict, exists: bool
+    ):
+        if self._directed:
+            self._meta.add_edge(u, v, metadata)
+            return
+        if x > y:
+            u, v = v, u
+        records = self._check_store()
+        if records is not None:
+            current = records.get((u, v))
+            reverse = None if x == y else records.get((v, u))
+            if current is None and reverse is None:
+                # Copy, so that edges added with the same dict do not share it.
+                records[(u, v)] = dict(metadata or {})
+            elif current is None:
+                reverse.update(metadata or {})
+            else:
+                if reverse is not None:
+                    current.update({**reverse, **current})
+                    del records[(v, u)]
+                current.update(metadata or {})
+            return
+
+        current = self._stored_edge(u, v)
+        reverse = None if x == y else self._stored_edge(v, u)
+        # The reverse record can be out of date once the edge exists. Pass every
+        # attribute, since a custom store may replace the record.
+        older = None if exists and current is not None else reverse
+        metadata = {**(older or {}), **(current or {}), **(metadata or {})}
+        if current is not None or reverse is None:
+            self._meta.add_edge(u, v, metadata)
+        if reverse is not None and reverse is not current:
+            self._meta.add_edge(v, u, dict(metadata))
+
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
         """
         Add a new edge to the graph between two nodes.
@@ -166,11 +284,12 @@ class NetworkitBackend(Backend):
         else:
             y = self.add_node(v, None)
 
-        # Insert metadata for this edge, replacing the previous metadata:
-        self._meta.add_edge(u, v, metadata)
+        # Insert metadata for this edge, or update the existing metadata:
+        exists = self._nk_graph.hasEdge(x, y)
+        self._add_edge_metadata(u, v, x, y, metadata, exists)
 
         # TODO: Support multigraphs, and allow duplicate edges.
-        if self.has_edge(u, v):
+        if exists:
             return
         return self._nk_graph.addEdge(x, y)
 
@@ -186,12 +305,13 @@ class NetworkitBackend(Backend):
 
         """
         if include_metadata:
+            records = None if self._directed else self._check_store()
             return [
                 (
                     self._names.get_name(u),
                     self._names.get_name(v),
-                    self._meta.get_edge(
-                        self._names.get_name(u), self._names.get_name(v)
+                    self._get_edge_metadata(
+                        self._names.get_name(u), self._names.get_name(v), u, v, records
                     ),
                 )
                 for u, v in self._nk_graph.iterEdges()
@@ -216,8 +336,9 @@ class NetworkitBackend(Backend):
             dict: Metadata associated with this edge
 
         """
-        if self.has_edge(u, v):
-            return self._meta.get_edge(u, v)
+        x, y = self._names.get_id(u), self._names.get_id(v)
+        if self._nk_graph.hasEdge(x, y):
+            return self._get_edge_metadata(u, v, x, y, None if self._directed else self._check_store())
         raise IndexError(f"The edge ({u}, {v}) is not in the graph.")
 
     def get_node_successors(
@@ -241,15 +362,10 @@ class NetworkitBackend(Backend):
         my_id = self._names.get_id(u)
         if include_metadata:
             val = {}
+            records = None if self._directed else self._check_store()
             for vid in self._nk_graph.iterNeighbors(my_id):
                 v = self._names.get_name(vid)
-                if self.is_directed():
-                    val[v] = self._meta.get_edge(u, v)
-                else:
-                    try:
-                        val[v] = self._meta.get_edge(u, v)
-                    except KeyError:
-                        val[v] = self._meta.get_edge(v, u)
+                val[v] = self._get_edge_metadata(u, v, my_id, vid, records)
             return val
 
         return iter(

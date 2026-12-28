@@ -1,3 +1,4 @@
+from ast import literal_eval
 from contextlib import nullcontext
 from numbers import Integral
 from pathlib import Path
@@ -6,6 +7,7 @@ import sys
 
 import pytest
 import os
+import pickle
 import pandas as pd
 
 import networkx as nx
@@ -512,6 +514,460 @@ def test_networkit_node_metadata_failure_rolls_back_physical_node():
 
     assert backend.get_node_count() == 0
     assert not backend.has_node("A")
+
+
+class _CustomMetadataStore(DictMetadataStore):
+    """A store with its own methods, at module level so that it can be pickled."""
+
+    def add_edge(self, u, v, metadata):
+        super().add_edge(u, v, metadata)
+
+
+# Every way to read the metadata of the only edge in an undirected graph.
+_NETWORKIT_EDGE_READS = {
+    "listing": lambda b, u, v: b.all_edges_as_iterable(include_metadata=True)[0][2],
+    "nx edges": lambda b, u, v: list(Graph(backend=b).nx.edges(data=True))[0][2],
+    "edge": lambda b, u, v: b.get_edge_by_id(u, v),
+    "reverse edge": lambda b, u, v: b.get_edge_by_id(v, u),
+    "neighbors": lambda b, u, v: b.get_node_neighbors(u, True)[v],
+    "reverse neighbors": lambda b, u, v: b.get_node_neighbors(v, True)[u],
+    "predecessors": lambda b, u, v: b.get_node_predecessors(u, True)[v],
+    "reverse predecessors": lambda b, u, v: b.get_node_predecessors(v, True)[u],
+    "nx": lambda b, u, v: Graph(backend=b).nx[u][v],
+    "reverse nx": lambda b, u, v: Graph(backend=b).nx[v][u],
+}
+
+
+def _networkit_edge_views(backend, u, v):
+    assert len(backend.all_edges_as_iterable()) == 1
+    return [read(backend, u, v) for read in _NETWORKIT_EDGE_READS.values()]
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("bulk", [False, True])
+@pytest.mark.parametrize("nodes", [("A", "B"), ("B", "A"), (1, "A"), (("x", 1), None)])
+@pytest.mark.parametrize("register_reversed", [False, True])
+def test_networkit_undirected_edge_has_one_set_of_metadata(nodes, register_reversed, bulk):
+    u, v = nodes
+    backend = NetworkitBackend()
+    for node in reversed(nodes) if register_reversed else nodes:
+        backend.add_node(node, {})
+
+    backend.add_edge(u, v, {"weight": 3, "color": "red"})
+    assert _networkit_edge_views(backend, u, v) == [{"weight": 3, "color": "red"}] * 10
+
+    if bulk:
+        backend.add_edges_from([(v, u, {"weight": 5}), (v, u, {"weight": 7})])
+    else:
+        backend.add_edge(v, u, {"weight": 7})
+    assert _networkit_edge_views(backend, u, v) == [{"weight": 7, "color": "red"}] * 10
+    assert len(backend._meta.edata) == backend.get_edge_count() == 1
+    assert dict(Graph(backend=backend).nx.degree(weight="weight")) == {u: 7, v: 7}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_directed_reciprocal_edges_keep_separate_metadata():
+    backend = NetworkitBackend(directed=True)
+    backend.add_edge("A", "B", {"weight": 3, "color": "red"})
+    backend.add_edge("B", "A", {"weight": 7})
+    backend.add_edge("B", "A", {"size": 1})
+
+    assert backend.get_edge_by_id("A", "B") == {"weight": 3, "color": "red"}
+    assert backend.get_edge_by_id("B", "A") == {"weight": 7, "size": 1}
+    assert backend.get_edge_count() == 2
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("directed", [False, True])
+def test_networkit_self_loop_updates_metadata(directed):
+    backend = NetworkitBackend(directed=directed)
+    backend.add_edge("A", "A", {"weight": 3, "color": "red"})
+    backend.add_edge("A", "A", {"weight": 7})
+
+    expected = {"weight": 7, "color": "red"}
+    assert backend.get_edge_by_id("A", "A") == expected
+    assert backend.all_edges_as_iterable(include_metadata=True) == [("A", "A", expected)]
+    assert backend.get_node_neighbors("A", include_metadata=True) == {"A": expected}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("register", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("stored", [("A", "B"), ("B", "A")])
+def test_networkit_reuses_existing_edge_metadata_in_either_orientation(register, stored):
+    store = DictMetadataStore()
+    store.add_edge(*stored, {"weight": 3, "color": "red"})
+    backend = NetworkitBackend(metadata_store=store)
+    for node in register:
+        backend.add_node(node, {})
+
+    backend.add_edge("A", "B", {"weight": 7})
+
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 7, "color": "red"}] * 10
+    assert len(store.edata) == 1
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("register", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("custom", [False, True])
+def test_networkit_combines_edge_metadata_stored_in_both_orientations(register, custom):
+    store = _CustomMetadataStore() if custom else DictMetadataStore()
+    store.add_edge("A", "B", {"weight": 3, "color": "red"})
+    store.add_edge("B", "A", {"weight": 5, "size": 1})
+    backend = NetworkitBackend(metadata_store=store)
+    for node in register:
+        backend.add_node(node, {})
+
+    backend.add_edge("B", "A", {"weight": 7})
+
+    expected = {"weight": 7, "color": "red", "size": 1}
+    assert _networkit_edge_views(backend, "A", "B") == [expected] * 10
+
+    # Neither record may bring back an old value when the store is used again.
+    reopened = NetworkitBackend(metadata_store=store)
+    for node in reversed(register):
+        reopened.add_node(node, {})
+    reopened.add_edge("A", "B", {})
+    assert _networkit_edge_views(reopened, "A", "B") == [expected] * 10
+
+    # The first graph still finds its edge in the shared store.
+    backend.add_edge("A", "B", {})
+    assert _networkit_edge_views(backend, "A", "B") == [expected] * 10
+
+    if not custom:
+        del backend.get_edge_by_id("A", "B")["color"]
+        backend.add_edge("A", "B", {"size": 2})
+        assert backend.get_edge_by_id("A", "B") == {"weight": 7, "size": 2}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("missing", [KeyError, IndexError, None])
+def test_networkit_custom_store_can_ignore_edge_orientation(missing):
+    class UnorderedMetadataStore(DictMetadataStore):
+        def add_edge(self, u, v, metadata):
+            self.edata.setdefault(frozenset([u, v]), {}).update(metadata or {})
+
+        def get_edge(self, u, v):
+            if frozenset([u, v]) in self.edata:
+                return dict(self.edata[frozenset([u, v])])
+            if missing is not None:
+                raise missing((u, v))
+
+    backend = NetworkitBackend(metadata_store=UnorderedMetadataStore())
+    backend.add_edge("A", "B", {"weight": 3, "color": "red"})
+    backend.add_edge("B", "A", {"weight": 7})
+
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 7, "color": "red"}] * 10
+    assert len(backend._meta.edata) == 1
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("stored", [None, ("A", "B"), ("B", "A")])
+def test_networkit_keeps_omitted_attributes_when_a_custom_store_replaces_records(stored):
+    class ReplacingMetadataStore(DictMetadataStore):
+        def add_edge(self, u, v, metadata):
+            self.edata[(u, v)] = dict(metadata or {})
+
+    store = ReplacingMetadataStore()
+    if stored:
+        store.add_edge(*stored, {"size": 1})
+    backend = NetworkitBackend(metadata_store=store)
+    backend.add_edge("A", "B", {"weight": 3, "color": "red"})
+    backend.add_edge("B", "A", {"weight": 7})
+    backend.add_edge("A", "A", {"weight": 1, "color": "blue"})
+    backend.add_edge("A", "A", {"weight": 2})
+
+    expected = {"weight": 7, "color": "red", **({"size": 1} if stored else {})}
+    assert backend.get_edge_by_id("A", "B") == expected
+    assert backend.get_edge_by_id("B", "A") == expected
+    assert backend.get_edge_by_id("A", "A") == {"weight": 2, "color": "blue"}
+    assert len(store.edata) == 2
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("missing", [KeyError, IndexError, None])
+@pytest.mark.parametrize("register", [("A", "B"), ("B", "A")])
+def test_networkit_custom_store_can_hold_either_orientation(register, missing):
+    class CustomMetadataStore(DictMetadataStore):
+        def get_edge(self, u, v):
+            if (u, v) in self.edata or missing is None:
+                return self.edata.get((u, v))
+            raise missing((u, v))
+
+    store = CustomMetadataStore()
+    store.add_edge("B", "A", {"weight": 3, "color": "red"})
+    backend = NetworkitBackend(metadata_store=store)
+    for node in register:
+        backend.add_node(node, {})
+    backend.add_edge("A", "B", {"weight": 7})
+
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 7, "color": "red"}] * 10
+    assert list(store.edata) == [("B", "A")]
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+@pytest.mark.parametrize("nodes", [("A", "B"), ("B", "A")])
+def test_networkit_attribute_writes_persist_after_two_records_are_combined(nodes, store_class):
+    backend = NetworkitBackend(metadata_store=store_class())
+    backend.add_edge(*nodes, {})
+    backend._meta = store_class()
+    backend._meta.edata = {
+        nodes: {"weight": 3},
+        tuple(reversed(nodes)): {"weight": 7, "size": 1},
+    }
+    graph = Graph(backend=backend)
+
+    nx.set_edge_attributes(graph.nx, {("A", "B"): 42}, "weight")
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 42, "size": 1}] * 10
+    metadata = graph.nx["B"]["A"]
+    backend.add_edge("B", "A", {"weight": 9})
+    assert metadata == {"weight": 9, "size": 1}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_reading_an_old_graph_removes_its_second_record():
+    backend = NetworkitBackend()
+    backend.add_edge("A", "B", {})
+    backend._meta = DictMetadataStore()
+    backend._meta.edata = {("A", "B"): {"weight": 3}, ("B", "A"): {"weight": 7}}
+    backend.get_edge_by_id("B", "A")["weight"] = 42
+
+    reopened = NetworkitBackend(metadata_store=backend._meta)
+    reopened.add_edge("B", "A", {})
+    assert _networkit_edge_views(reopened, "A", "B") == [{"weight": 42}] * 10
+
+    # A second record can also be written directly to the store of a live graph.
+    backend._meta.add_edge("B", "A", {"size": 1})
+    backend.add_edge("B", "A", {})
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 42, "size": 1}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("nodes", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+def test_networkit_reusing_the_store_of_an_old_graph_keeps_its_values(nodes, store_class):
+    backend = NetworkitBackend(metadata_store=store_class())
+    backend.add_edge(*nodes, {})
+    backend._meta = store_class()
+    backend._meta.edata = {("A", "B"): {"weight": 3}, ("B", "A"): {"weight": 7}}
+    expected = dict(backend.get_edge_by_id("A", "B"))
+
+    reopened = NetworkitBackend(metadata_store=backend._meta)
+    reopened.add_edge(*reversed(nodes), {})
+    for graph in (backend, reopened):
+        assert _networkit_edge_views(graph, "A", "B") == [expected] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("nodes", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("read_first", [False, True])
+@pytest.mark.parametrize("weights", [(9,), (8, 9)])
+def test_networkit_updates_both_records_of_a_store_that_keeps_the_given_dict(
+    nodes, read_first, weights
+):
+    class KeepingMetadataStore(DictMetadataStore):
+        def add_edge(self, u, v, metadata):
+            self.edata[(u, v)] = metadata
+
+    backend = NetworkitBackend(metadata_store=KeepingMetadataStore())
+    backend.add_edge(*nodes, {})
+    backend._meta = KeepingMetadataStore()
+    backend._meta.edata = {("A", "B"): {"weight": 3}, ("B", "A"): {"weight": 7}}
+    if read_first:
+        backend.get_edge_by_id("A", "B")
+    for weight in weights:
+        backend.add_edge("B", "A", {"weight": weight})
+
+    reopened = NetworkitBackend(metadata_store=backend._meta)
+    reopened.add_edge(*reversed(nodes), {})
+    for graph in (backend, reopened):
+        assert _networkit_edge_views(graph, "A", "B") == [{"weight": 9}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("write", [False, True])
+def test_networkit_removes_a_second_key_for_the_same_dict(write):
+    shared = {"weight": 3}
+    store = DictMetadataStore()
+    store.edata = {("A", "B"): shared, ("B", "A"): shared}
+    backend = NetworkitBackend(metadata_store=None if not write else store)
+    backend.add_edge("A", "B", {})
+    backend._meta = store
+
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 3}] * 10
+    assert len(store.edata) == 1
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_updates_do_not_copy_existing_metadata():
+    class NoCopy(dict):
+        # Python only calls keys() to copy a dict subclass that defines __iter__.
+        def __iter__(self):
+            raise AssertionError("copied the existing metadata")
+
+        keys = __iter__
+
+    backend = NetworkitBackend()
+    backend.add_edge("A", "B", {})
+    backend._meta.edata[("A", "B")] = NoCopy(weight=3)
+    backend.add_edge("B", "A", {"weight": 7})
+    assert backend.get_edge_by_id("A", "B")["weight"] == 7
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_leaves_unusual_dict_store_records_alone():
+    class TextMetadataStore(DictMetadataStore):
+        def __init__(self):
+            self.ndata, self.edges = {}, {}
+
+        def add_edge(self, u, v, metadata):
+            self.edges[(u, v)] = repr(metadata)
+
+        def get_edge(self, u, v):
+            return literal_eval(self.edges[(u, v)])
+
+    backend = NetworkitBackend(metadata_store=TextMetadataStore())
+    backend.add_edge("A", "B", {"weight": 3, "color": "red"})
+    backend.add_edge("B", "A", {"weight": 7})
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 7, "color": "red"}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+@pytest.mark.parametrize("supplied", [False, True])
+def test_networkit_deleted_attributes_do_not_come_back(store_class, supplied):
+    store = store_class()
+    store.edata = {("A", "B"): {"weight": 3}, ("B", "A"): {"color": "red"}}
+    backend = NetworkitBackend(metadata_store=store if supplied else store_class())
+    backend.add_edge("A", "B", {})
+    backend._meta = store
+    graph = Graph(backend=backend)
+
+    del graph.nx["A"]["B"]["color"]
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 3}] * 10
+    backend.add_edge("B", "A", {"size": 1})
+    assert _networkit_edge_views(backend, "A", "B") == [{"weight": 3, "size": 1}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("register", [("A", "B"), ("B", "A")])
+def test_networkit_returned_edge_metadata_stays_live_when_the_store_is_reused(register):
+    first = NetworkitBackend(metadata_store=DictMetadataStore())
+    first.add_edge("A", "B", {"weight": 3})
+    metadata = first.get_edge_by_id("A", "B")
+    second = NetworkitBackend(metadata_store=first._meta)
+    for node in register:
+        second.add_node(node, {})
+
+    second.add_edge("A", "B", {"weight": 7})
+    assert metadata == {"weight": 7}
+    first.add_edge("B", "A", {"weight": 9})
+    metadata["size"] = 1
+    for backend in (first, second):
+        assert _networkit_edge_views(backend, "A", "B") == [{"weight": 9, "size": 1}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+def test_networkit_separates_edges_that_share_a_dict_in_a_restored_graph(store_class):
+    backend = NetworkitBackend(metadata_store=store_class())
+    backend.add_edge("A", "B", {})
+    backend.add_edge("A", "C", {})
+    shared = {"weight": 3}
+    backend._meta = store_class()
+    backend._meta.edata = {("A", "B"): shared, ("A", "C"): shared}
+
+    backend.add_edge("B", "A", {"weight": 7})
+
+    assert backend.get_edge_by_id("A", "B") == {"weight": 7}
+    assert backend.get_edge_by_id("A", "C") == {"weight": 3}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("stored", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("written", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+def test_networkit_separates_edges_that_share_a_dict_in_an_existing_store(
+    stored, written, store_class
+):
+    shared = {"weight": 3}
+    store = store_class()
+    store.add_edge(*stored, shared)
+    store.add_edge("A", "C", shared)
+    backend = NetworkitBackend(metadata_store=store)
+    backend.add_edge("A", "C", {})
+
+    backend.add_edge(*written, {"weight": 7})
+
+    assert backend.get_edge_by_id("A", "B") == {"weight": 7}
+    assert backend.get_edge_by_id("A", "C") == {"weight": 3}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+@pytest.mark.parametrize("first_read", _NETWORKIT_EDGE_READS)
+@pytest.mark.parametrize("nodes", [("A", "B"), ("B", "A")])
+@pytest.mark.parametrize("store_class", [DictMetadataStore, _CustomMetadataStore])
+@pytest.mark.parametrize("two_records", [False, True])
+def test_networkit_reads_edges_of_a_graph_pickled_by_an_older_version(
+    first_read, nodes, store_class, two_records
+):
+    old = NetworkitBackend(metadata_store=store_class())
+    old.add_edge(*nodes, {})
+    # Older versions keyed each record by the order of the write.
+    old._meta.edata = {tuple(reversed(nodes)): {"weight": 7, "size": 1}}
+    expected = {"weight": 7, "size": 1}
+    if two_records:
+        old._meta.edata[nodes] = {"weight": 3, "color": "red"}
+        expected = {"weight": 3, "size": 1, "color": "red"}
+    vars(old).pop("_checked_source", None)
+    vars(old).pop("_checked_graph", None)
+    backend = pickle.loads(pickle.dumps(old))
+
+    assert _NETWORKIT_EDGE_READS[first_read](backend, "A", "B") == expected
+    assert _networkit_edge_views(backend, "A", "B") == [expected] * 10
+    assert dict(Graph(backend=backend).nx.degree(weight="size")) == {"A": 1, "B": 1}
+
+    backend = pickle.loads(pickle.dumps(old))
+    backend.add_edge(*reversed(nodes), {"weight": 9})
+    assert _networkit_edge_views(backend, "A", "B") == [{**expected, "weight": 9}] * 10
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_returned_edge_metadata_stays_live():
+    backend = NetworkitBackend()
+    backend.add_edge("A", "B", {"weight": 3})
+    metadata = backend.get_edge_by_id("B", "A")
+
+    backend.add_edge("B", "A", {"weight": 7})
+    assert metadata == {"weight": 7}
+    metadata["weight"] = 9
+    assert backend.get_edge_by_id("A", "B") == {"weight": 9}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_undirected_edges_do_not_share_the_callers_metadata():
+    backend = NetworkitBackend()
+    metadata = {"weight": 3}
+    backend.add_edge("A", "B", metadata)
+    backend.add_edge("A", "C", metadata)
+    backend.add_edge("B", "A", {"weight": 7})
+
+    assert backend.get_edge_by_id("A", "B") == {"weight": 7}
+    assert backend.get_edge_by_id("A", "C") == {"weight": 3}
+    assert metadata == {"weight": 3}
+
+
+@pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
+def test_networkit_edge_metadata_does_not_compare_node_names():
+    # Comparing pd.NA, even for equality, raises TypeError when used as a bool.
+    backend = NetworkitBackend()
+    backend.add_edge(pd.NA, "A", {"weight": 3})
+    backend.add_edge("A", pd.NA, {"weight": 7})
+    backend.add_edge(pd.NA, pd.NA, {"weight": 1})
+
+    assert backend.get_edge_by_id(pd.NA, "A") == {"weight": 7}
+    assert backend.get_edge_by_id("A", pd.NA) == {"weight": 7}
+    assert backend.get_edge_by_id(pd.NA, pd.NA) == {"weight": 1}
 
 
 @pytest.mark.skipif(not _CAN_IMPORT_NETWORKIT, reason="networkit is not installed")
