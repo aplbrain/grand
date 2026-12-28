@@ -19,6 +19,7 @@ if importlib.util.find_spec("boto3") is None:
     sys.modules["boto3.dynamodb.conditions"] = conditions
     types = ModuleType("boto3.dynamodb.types")
     types.TypeSerializer = Mock()
+    types.TypeDeserializer = Mock()
     sys.modules["boto3.dynamodb.types"] = types
 
 from ._dynamodb import (  # noqa: E402
@@ -316,6 +317,21 @@ def test_ingest_checks_endpoints_before_updating_a_legacy_id(dynamodb):
     assert len(dynamodb.all_edges_as_iterable()) == 2
     assert dynamodb.get_edge_by_id("a__b", "c") == {"weight": 2, "kind": "first"}
     assert dynamodb.get_edge_by_id("a", "b__c") == {"kind": "second"}
+
+
+def test_ingest_numeric_endpoints_on_a_pre_index_table(dynamodb):
+    # v0.7 stored the original endpoint types on a table without indexes.
+    table = _create_dynamo_table("legacy_edges", "key", dynamodb._resource)
+    table.put_item(Item={"key": "__1__2", "Source": 1, "Target": 2, "keep": True})
+    graph = DynamoDBBackend(
+        dynamodb_url=None, primary_key="key", edge_table_name=table.name
+    )
+    edges = pd.DataFrame({"src": [1], "dst": [2], "weight": [3]})
+    graph.ingest_from_edgelist_dataframe(edges, "src", "dst")
+    assert table.scan()["Items"] == [
+        {"key": "__1__2", "Source": "1", "Target": "2", "keep": True, "weight": 3}
+    ]
+    assert set(graph.all_nodes_as_iterable()) == {"1", "2"}
 
 
 def test_ingest_cannot_reassign_a_legacy_edge_after_reading_it(dynamodb, monkeypatch):

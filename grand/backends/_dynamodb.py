@@ -5,7 +5,7 @@ import time
 import pandas as pd
 import boto3
 from boto3.dynamodb.conditions import Key
-from boto3.dynamodb.types import TypeSerializer
+from boto3.dynamodb.types import TypeDeserializer, TypeSerializer
 
 from .backend import Backend
 from ._edge_identity import edge_identity
@@ -341,7 +341,7 @@ class DynamoDBBackend(Backend):
                 return item
         return None
 
-    def _edge_update(self, u, v, metadata, edge_id):
+    def _edge_update(self, u, v, metadata, existing):
         for key in (self._primary_key, self._edge_source_key, self._edge_target_key):
             if key in metadata:
                 raise KeyError(f"'{key}' is reserved for the edge ID or endpoints")
@@ -350,11 +350,16 @@ class DynamoDBBackend(Backend):
             self._edge_target_key: str(v),
             **metadata,
         }
+        edge_id = existing[self._primary_key] if existing else edge_identity(u, v)
         update = {"Key": {self._primary_key: edge_id}, **_set_attributes(attributes)}
         if edge_id.startswith("__"):
             # The first two assignments are Source and Target. A colliding
-            # legacy key may have changed owners since we read it.
-            update["ConditionExpression"] = "#k0 = :v0 AND #k1 = :v1"
+            # legacy key may have changed owners since we read it. Compare
+            # the stored types, as older tables allowed numeric endpoints.
+            update["ConditionExpression"] = "#k0 = :src AND #k1 = :dst"
+            values = update["ExpressionAttributeValues"]
+            values[":src"] = existing[self._edge_source_key]
+            values[":dst"] = existing[self._edge_target_key]
         return update
 
     def add_edge(self, u: Hashable, v: Hashable, metadata: dict):
@@ -373,9 +378,7 @@ class DynamoDBBackend(Backend):
             Hashable: The edge ID, as inserted.
 
         """
-        existing = self._edge_item(u, v)
-        edge_id = existing[self._primary_key] if existing else edge_identity(u, v)
-        update = self._edge_update(u, v, metadata, edge_id)
+        update = self._edge_update(u, v, metadata, self._edge_item(u, v))
 
         if not self.has_node(u):
             self.add_node(u, {})
@@ -654,7 +657,6 @@ class DynamoDBBackend(Backend):
         """Find missing nodes and resolve legacy edge IDs without reading metadata."""
         pk = self._primary_key
         source, target = self._edge_source_key, self._edge_target_key
-        ids = {pair: edge_identity(*pair) for pair in edges}
         # A transaction can update or create an edge without reading it.
         # Only a matching legacy ID could change which key to write.
         legacy = {(u, v): f"__{u}__{v}" for u, v in edges}
@@ -668,14 +670,16 @@ class DynamoDBBackend(Backend):
 
         missing = set(nodes)
         matches = {}
+        deserialize = TypeDeserializer().deserialize
         for items in self._batch_get_items(requests):
             for item in items.get(self._node_table_name, []):
                 missing.discard(item[pk]["S"])
-            for item in items.get(self._edge_table_name, []):
+            for raw in items.get(self._edge_table_name, []):
                 # A__B -> C and A -> B__C have the same legacy ID.
-                pair = item[source]["S"], item[target]["S"]
-                if legacy.get(pair) == item[pk]["S"]:
-                    matches[ids[pair]] = pair
+                item = deserialize({"M": raw})
+                pair = str(item[source]), str(item[target])
+                if legacy.get(pair) == item[pk]:
+                    matches[edge_identity(*pair)] = pair, item
 
         # Prefer the current ID if both formats exist, as in _edge_item.
         if matches:
@@ -683,11 +687,9 @@ class DynamoDBBackend(Backend):
             for items in self._batch_get_items(requests):
                 for item in items.get(self._edge_table_name, []):
                     del matches[item[pk]["S"]]
-            for pair in matches.values():
-                ids[pair] = legacy[pair]
-        return missing, ids
+        return missing, dict(matches.values())
 
-    def _write_batch(self, missing, edges, ids):
+    def _write_batch(self, missing, edges, legacy):
         # Guard against a concurrent node creation between the read and write.
         writes = [
             {"Put": {"TableName": self._node_table_name, **self._new_node({"S": node})}}
@@ -697,12 +699,11 @@ class DynamoDBBackend(Backend):
         # aren't safe to share between threads.
         serialize = TypeSerializer().serialize
         for (u, v), attrs in edges.items():
-            update = self._edge_update(u, v, attrs, ids[u, v])
-            update["Key"] = {self._primary_key: {"S": ids[u, v]}}
-            values = update["ExpressionAttributeValues"]
-            update["ExpressionAttributeValues"] = {
-                key: serialize(value) for key, value in values.items()
-            }
+            update = self._edge_update(u, v, attrs, legacy.get((u, v)))
+            for field in ("Key", "ExpressionAttributeValues"):
+                update[field] = {
+                    key: serialize(value) for key, value in update[field].items()
+                }
             writes.append({"Update": {"TableName": self._edge_table_name, **update}})
         client = self._client
         try:
@@ -721,12 +722,12 @@ class DynamoDBBackend(Backend):
             mid = len(pairs) // 2
             left = dict(pairs[:mid])
             endpoints = {node for pair in left for node in pair}
-            self._write_batch(missing & endpoints, left, ids)
-            self._write_batch(missing - endpoints, dict(pairs[mid:]), ids)
+            self._write_batch(missing & endpoints, left, legacy)
+            self._write_batch(missing - endpoints, dict(pairs[mid:]), legacy)
 
     def _ingest_batch(self, nodes, edges):
-        missing, ids = self._batch_keys(nodes, edges)
-        self._write_batch(missing, edges, ids)
+        missing, legacy = self._batch_keys(nodes, edges)
+        self._write_batch(missing, edges, legacy)
 
     def ingest_from_edgelist_dataframe(
         self, edgelist: pd.DataFrame, source_column: str, target_column: str
