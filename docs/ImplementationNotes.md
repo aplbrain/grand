@@ -12,7 +12,7 @@ Alternatively, you can call the `add_node` operation with the `upsert` flag set 
 
 ## Node IDs in SQL and DynamoDB
 
-`SQLBackend` and `DynamoDBBackend` store node IDs as text, using `str(node)`. This means `1` and `"1"` name the same node, while `2` and `2.0` name different nodes. You can use integers or their string equivalents for node and edge lookups. Node lists, edge lists and neighbors return IDs as text.
+`SQLBackend` and `DynamoDBBackend` store node IDs as text, using `str(node)`. This means `1` and `"1"` name the same node, while `2` and `2.0` name different nodes. You can use integers or their string equivalents for node and edge lookups. Node lists, edge lists and neighbors return IDs as text in new tables. [Older SQL tables](SQL-upgrades.md) can still return integers or bytes.
 
 **Use text IDs at both ends of a NetworkX path.** NetworkX compares the IDs you pass with the text IDs it gets back. On a directed graph with just one edge added by `G.nx.add_edge(12, 13)`, `nx.has_path(G.nx, "12", "13")` returns `True` but `nx.has_path(G.nx, 12, 13)` returns `False`.
 
