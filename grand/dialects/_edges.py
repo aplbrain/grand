@@ -43,9 +43,9 @@ class _BulkEdges:
         backend = self._adjdict._parent.backend
         while isinstance(backend, backends.InMemoryCachedBackend):
             backend = backend.backend
-        # Other backends can have structural fields in bulk metadata, or
-        # approximate edge counts. Only SQL supplies both contracts here.
-        return isinstance(backend, getattr(backends, "SQLBackend", ()))
+        # Subclasses may filter adjacency or override all_edges_as_iterable
+        # without SQL's order_by_id option. Keep their normal iteration path.
+        return type(backend) is getattr(backends, "SQLBackend", None)
 
     def __len__(self):
         if self._use_bulk():

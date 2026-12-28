@@ -13,6 +13,19 @@ def sql(directed):
         yield backend
 
 
+def test_sql_subclasses_keep_the_original_bulk_method_signature():
+    sql_backend = pytest.importorskip("grand.backends._sqlbackend").SQLBackend
+
+    class CustomSQL(sql_backend):
+        def all_edges_as_iterable(self, include_metadata=False):
+            return super().all_edges_as_iterable(include_metadata)
+
+    with CustomSQL(directed=True) as backend:
+        graph = Graph(backend).nx
+        graph.add_edge("a", "b", weight=1)
+        assert list(graph.edges(data=True)) == [("a", "b", {"weight": 1})]
+
+
 @pytest.mark.parametrize("directed", [False, True])
 @pytest.mark.parametrize("cached", [False, True])
 def test_sql_edge_query_budget(sql, directed, cached):
