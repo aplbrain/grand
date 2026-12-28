@@ -270,7 +270,6 @@ def test_undirected_bulk_degrees_scan_edges_once_and_deduplicate(backend):
 def test_add_edge_uses_collision_safe_bounded_identity(backend):
     backend._node_table.get_item.return_value = {"Item": {"ID": "exists"}}
     backend._edge_table.get_item.return_value = {}
-    backend._edge_table.query.return_value = {"Items": []}
 
     backend.add_edge("a__b", "c", {"edge": 1})
     first = backend._edge_table.update_item.call_args.kwargs["Key"]
@@ -279,6 +278,8 @@ def test_add_edge_uses_collision_safe_bounded_identity(backend):
 
     assert first["ID"] != second["ID"]
     assert len(first["ID"]) == len(second["ID"]) == 67
+    backend._edge_table.query.assert_not_called()
+    backend._edge_table.scan.assert_not_called()
 
 
 def test_add_edge_uses_primary_key_lookup_without_index_query(backend):
@@ -295,9 +296,26 @@ def test_add_edge_uses_primary_key_lookup_without_index_query(backend):
     backend.add_edge("A", "B", {"new": True})
 
     backend._edge_table.get_item.assert_called_once_with(
-        Key={"ID": edge_identity("A", "B")}
+        Key={"ID": edge_identity("A", "B")}, ConsistentRead=True
     )
     backend._edge_table.query.assert_not_called()
+
+
+@pytest.mark.parametrize("extra", ["", "x"])
+def test_directed_miss_only_checks_possible_legacy_keys(backend, extra):
+    # The limit is measured in UTF-8 bytes, including both separators.
+    u, v = "é" * 1021, "ab" + extra
+    backend._edge_table.get_item.return_value = {}
+    with pytest.raises(KeyError):
+        backend.get_edge_by_id(u, v)
+    expected = [edge_identity(u, v)]
+    if not extra:
+        expected.append(f"__{u}__{v}")
+    reads = backend._edge_table.get_item.call_args_list
+    assert [call.kwargs["Key"]["ID"] for call in reads] == expected
+    assert all(call.kwargs["ConsistentRead"] for call in reads)
+    backend._edge_table.query.assert_not_called()
+    backend._edge_table.scan.assert_not_called()
 
 
 @pytest.fixture
@@ -383,11 +401,82 @@ def test_default_estimate_and_explicit_paginated_node_count(backend):
     assert second.kwargs == {**first.kwargs, "ExclusiveStartKey": {"ID": "x"}}
 
 
-def test_add_edge_updates_legacy_dynamodb_item_in_place(dynamodb):
+def test_directed_hub_writes_use_bounded_point_reads(dynamodb, monkeypatch):
+    dynamodb._directed = True
+    table = dynamodb._edge_table
+    read = Mock(wraps=table.get_item)
+    monkeypatch.setattr(table, "get_item", read)
+    monkeypatch.setattr(table, "query", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(table, "scan", Mock(side_effect=AssertionError))
+
+    for i in range(50):
+        dynamodb.add_edge("hub", i, {"weight": i})
+    assert read.call_count == 100
+
+    read.reset_mock()
+    for i in range(50):
+        dynamodb.add_edge("hub", i, {"keep": True})
+    assert read.call_count == 50
+    assert dynamodb.get_edge_by_id("hub", "49") == {"weight": 49, "keep": True}
+    assert not dynamodb.has_edge("49", "hub")
+
+
+@pytest.mark.parametrize("directed", [False, True])
+def test_add_edge_updates_legacy_dynamodb_item_in_place(dynamodb, directed):
+    dynamodb._directed = directed
     old = {"key": "__A__B", "Source": "A", "Target": "B", "old": True}
     dynamodb._edge_table.put_item(Item=old)
+    assert dynamodb.get_edge_by_id("A", "B") == {"old": True}
     dynamodb.add_edge("A", "B", {"new": True})
     assert dynamodb._edge_table.scan()["Items"] == [{**old, "new": True}]
+
+
+def test_directed_legacy_collision_does_not_reassign_the_edge(dynamodb):
+    dynamodb._directed = True
+    old = {"key": "__a__b__c", "Source": "a__b", "Target": "c", "weight": 2}
+    dynamodb._edge_table.put_item(Item=old)
+    assert not dynamodb.has_edge("a", "b__c")
+    dynamodb.add_edge("a", "b__c", {"weight": 7})
+    dynamodb.add_edge("a__b", "c", {"keep": True})
+    assert dynamodb.get_edge_by_id("a", "b__c") == {"weight": 7}
+    assert dynamodb.get_edge_by_id("a__b", "c") == {"weight": 2, "keep": True}
+    assert len(dynamodb.all_edges_as_iterable()) == 2
+
+
+def test_directed_legacy_update_checks_ownership_at_write_time(dynamodb, monkeypatch):
+    dynamodb._directed = True
+    table = dynamodb._edge_table
+    old = {"key": "__a__b__c", "Source": "a__b", "Target": "c"}
+    other = {**old, "Source": "a", "Target": "b__c", "weight": 7}
+    table.put_item(Item=old)
+    update = table.update_item
+
+    def change_owner(**kwargs):
+        table.put_item(Item=other)
+        return update(**kwargs)
+
+    monkeypatch.setattr(table, "update_item", change_owner)
+    with pytest.raises(dynamodb._client.exceptions.ConditionalCheckFailedException):
+        dynamodb.add_edge("a__b", "c", {"weight": 2})
+    assert table.scan()["Items"] == [other]
+
+
+def test_directed_current_key_takes_precedence_and_checks_endpoints(dynamodb):
+    dynamodb._directed = True
+    old = {"key": "__A__B", "Source": "A", "Target": "B", "weight": 2}
+    current = {**old, "key": edge_identity("A", "B"), "weight": 3}
+    table = dynamodb._edge_table
+    table.put_item(Item=old)
+    table.put_item(Item=current)
+    dynamodb.add_edge("A", "B", {"keep": True})
+    assert dynamodb.get_edge_by_id("A", "B") == {"weight": 3, "keep": True}
+    assert table.get_item(Key={"key": old["key"]})["Item"] == old
+
+    unrelated = {**current, "Target": "X"}
+    table.put_item(Item=unrelated)
+    with pytest.raises(ValueError, match="conflicting endpoints"):
+        dynamodb.add_edge("A", "B", {"weight": 7})
+    assert table.get_item(Key={"key": current["key"]})["Item"] == unrelated
 
 
 def test_add_node_updates_only_supplied_attributes(dynamodb):
