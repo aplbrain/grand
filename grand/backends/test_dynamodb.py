@@ -655,7 +655,7 @@ def test_undirected_edge_keeps_first_orientation_after_reopen(dynamodb, u, v, ba
         assert list(graph.get_node_predecessors(a)) == [b]
         assert graph.degree(a) == 1
     assert graph.degrees() == {u: 1, v: 1}
-    assert Graph(backend=graph).nx.degree(weight="weight") == {u: 7, v: 7}
+    assert dict(Graph(backend=graph).nx.degree(weight="weight")) == {u: 7, v: 7}
 
 
 def test_reverse_rows_fold_in_one_batch_and_across_batches(dynamodb):
