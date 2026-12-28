@@ -13,6 +13,11 @@ class Backend(abc.ABC):
 
     Do not use this class directly.
 
+    Backends can also define any of `remove_node`, `remove_nodes_from`,
+    `remove_edge`, `remove_edges_from`, `clear_edges` and `clear`. The NetworkX
+    dialect raises NotImplementedError for operations a backend does not define,
+    except that it can build `remove_nodes_from` from `remove_node`.
+
     """
 
     # Whether node IDs are stored as str(node), whatever type they are given as.
@@ -352,7 +357,17 @@ class InMemoryCachedBackend(CachedBackend):
         "add_edge",
         "add_edges_from",
         "ingest_from_edgelist_dataframe",
+    ]
+
+    # These always reach the backend, even if a caller replaces the lists above
+    # and below. A cached removal would silently do nothing.
+    _removal_methods = [
         "remove_node",
+        "remove_nodes_from",
+        "remove_edge",
+        "remove_edges_from",
+        "clear_edges",
+        "clear",
     ]
 
     _default_write_methods = [
@@ -361,7 +376,6 @@ class InMemoryCachedBackend(CachedBackend):
         "add_edge",
         "add_edges_from",
         "ingest_from_edgelist_dataframe",
-        "remove_node",
     ]
 
     def __init__(
@@ -388,10 +402,14 @@ class InMemoryCachedBackend(CachedBackend):
         self.backend = backend
         self._stores_ids_as_text = getattr(backend, "_stores_ids_as_text", False)
         self._dirty_cache_on_write = dirty_cache_on_write
-        self._uncacheable_methods = (
-            uncacheable_methods or self._default_uncacheable_methods
-        )
-        self._write_methods = write_methods or self._default_write_methods
+        self._uncacheable_methods = [
+            *(uncacheable_methods or self._default_uncacheable_methods),
+            *self._removal_methods,
+        ]
+        self._write_methods = [
+            *(write_methods or self._default_write_methods),
+            *self._removal_methods,
+        ]
         if cache_type not in self._cache_types:
             raise ValueError(
                 f"Unknown cache type: {cache_type}. "
@@ -405,11 +423,20 @@ class InMemoryCachedBackend(CachedBackend):
             method_ = getattr(self.backend, name)
 
             def dirty_cache_dec_wrapper(*args, **kwargs):
+                if name in ("remove_nodes_from", "remove_edges_from"):
+                    args = tuple(map(self._clear_cache_between, args))
+                    kwargs = {
+                        key: self._clear_cache_between(value)
+                        for key, value in kwargs.items()
+                    }
                 try:
                     result = method_(*args, **kwargs)
                 except BaseException:
-                    # Earlier batches may have committed before an interruption.
-                    if name == "ingest_from_edgelist_dataframe":
+                    # Part of the write may have gone through before it failed.
+                    if (
+                        name == "ingest_from_edgelist_dataframe"
+                        or name in self._removal_methods
+                    ):
                         self.clear_cache()
                     raise
                 self.clear_cache()
@@ -433,6 +460,25 @@ class InMemoryCachedBackend(CachedBackend):
 
             if self._dirty_cache_on_write and method in self._write_methods:
                 setattr(self, method, _dirty_cache_decorator(method))
+
+    def _clear_cache_between(self, items):
+        """
+        Let a lazy input that reads this graph see the removals made so far.
+        """
+        # Subclasses of these can still read the graph while they are iterated.
+        if type(items) in (list, tuple, set, frozenset, dict, str):
+            return items
+        try:
+            iterator = iter(items)
+        except TypeError:
+            return items
+
+        def lazy_items():
+            for item in iterator:
+                yield item
+                self.clear_cache()
+
+        return lazy_items()
 
     def _wrapped(self, method: str) -> Callable:
         def snapshot(*args, **kwargs):
