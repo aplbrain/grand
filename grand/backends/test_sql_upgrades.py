@@ -1,4 +1,5 @@
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
 import pytest
@@ -238,3 +239,43 @@ def test_case_insensitive_collation_keeps_distinct_endpoints(tmp_path):
         assert graph.get_edge_by_id("a", "b") == {"old": True}
         assert graph.get_edge_by_id("A", "B") == {"new": True}
         assert sqlalchemy.inspect(graph._engine).get_indexes("grand_Edges") == []
+
+
+@pytest.mark.parametrize("directed", [True, False])
+def test_transaction_sees_legacy_edge_added_after_open(tmp_path, directed):
+    path = tmp_path / "graph.db"
+    u, v = ("A", "B") if directed else ("B", "A")
+    with SQLBackend(db_url=f"sqlite:///{path}", directed=directed) as graph:
+        with graph.transaction():
+            graph.add_edge("A", "B", {"weight": 1})
+            assert not graph.has_node("C")
+
+        # Another writer introduces a legacy duplicate after the first lookup.
+        with sqlite3.connect(path) as db:
+            db.execute("INSERT INTO grand_Nodes VALUES ('C', '{}')")
+            db.execute(
+                """INSERT INTO grand_Edges VALUES ('__A__B', '{"old":true}', 'A', 'B')"""
+            )
+        db.close()
+
+        with pytest.raises(ValueError, match="Multiple edges"), graph.transaction():
+            assert graph.has_node("C")
+            graph.add_edge("C", "D", {})
+            graph.add_edge(u, v, {"weight": 2})
+        assert not graph.has_node("D")
+        assert graph.get_edge_count() == 2
+
+
+def test_shared_sql_connection_consumes_each_lookup_before_reuse(legacy_graph):
+    with SQLBackend(
+        db_url=f"sqlite:///{legacy_graph}",
+        sqlalchemy_kwargs={"connect_args": {"check_same_thread": False}},
+    ) as graph:
+        graph.add_edge("A", "C", {"weight": 2})
+
+        def read_weight(target):
+            assert graph.has_node(target)
+            return graph.get_edge_by_id("A", target)["weight"]
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            assert list(pool.map(read_weight, ["B", "C"] * 100)) == [1, 2] * 100
