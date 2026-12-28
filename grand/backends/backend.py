@@ -557,9 +557,10 @@ class InMemoryCachedBackend(CachedBackend):
             try:
                 return method(*args, **kwargs)
             finally:
-                self._write_depth -= 1
-                # Even a failed operation can have changed the graph.
+                # Keep reads uncached until the old entries are gone. Even
+                # a failed operation can have changed the graph.
                 self.clear_cache()
+                self._write_depth -= 1
 
         return write
 
