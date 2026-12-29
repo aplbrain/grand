@@ -1,0 +1,72 @@
+name: Publish to PyPI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published GitHub release tag (e.g. v0.9.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency: pypi-${{ github.event.release.tag_name || inputs.tag }}
+
+jobs:
+  publish:
+    if: >-
+      (github.event_name == 'release' && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download and verify the GitHub release files
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+        shell: bash
+        run: |
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Expected a release tag like v0.9.0"
+            exit 1
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" > release.json
+          if ! jq -e --arg tag "$TAG" \
+            '.tag_name == $tag and .draft == false and .prerelease == false' release.json >/dev/null; then
+            echo "::error::Expected a published, stable release"
+            exit 1
+          fi
+
+          base="grand_graph-${TAG#v}"
+          wheel="$base-py3-none-any.whl"
+          sdist="$base.tar.gz"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir dist \
+            --pattern "$wheel" --pattern "$sdist"
+          for file in "$wheel" "$sdist"; do
+            digest=$(jq -r --arg file "$file" '.assets[] | select(.name == $file) | .digest' release.json)
+            if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Missing release file or SHA-256 digest for $file"
+              exit 1
+            fi
+            echo "${digest#sha256:}  dist/$file" | sha256sum -c -
+          done
+
+          # Renaming an archive doesn't change the version inside it.
+          unzip -p "dist/$wheel" "$base.dist-info/METADATA" | grep -Fx "Version: ${TAG#v}"
+          tar -xOzf "dist/$sdist" "$base/PKG-INFO" | grep -Fx "Version: ${TAG#v}"
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.1"
+          require-checksums: true
+          enable-cache: false
+
+      - name: Upload to PyPI
+        env:
+          UV_PUBLISH_TOKEN: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          : "${UV_PUBLISH_TOKEN:?Set the PYPI_API_TOKEN Actions secret}"
+          uv publish --trusted-publishing never --check-url https://pypi.org/simple/
