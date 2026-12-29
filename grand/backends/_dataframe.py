@@ -30,6 +30,32 @@ def _true_positions(mask: pd.Series):
     return mask.to_numpy(dtype=bool, na_value=False).nonzero()[0].tolist()
 
 
+def _take_values(series, positions):
+    # Select the neighbors without constructing a DataFrame for every node.
+    # Preserve pandas scalar types for extension arrays and timestamps.
+    if isinstance(series.dtype, np.dtype) and series.dtype.kind in "biufcO":
+        return series.to_numpy(copy=False)[positions].tolist()
+    return series.iloc[positions]
+
+
+class _EndpointIndex:
+    """Positions grouped by one endpoint, in original row order within each group."""
+
+    def __init__(self, column):
+        codes, labels = pd.factorize(column, sort=False)
+        self.labels = pd.Index(labels, tupleize_cols=False)
+        self.positions = np.argsort(codes, kind="stable")
+        # The first offset skips missing values (code -1), just like a mask.
+        self.offsets = np.bincount(codes + 1, minlength=len(labels) + 1).cumsum()
+
+    def rows(self, node):
+        try:
+            group = self.labels.get_loc(node)
+        except KeyError:
+            return self.positions[:0]
+        return self.positions[self.offsets[group] : self.offsets[group + 1]]
+
+
 class DataFrameBackend(Backend):
     def __init__(
         self,
@@ -274,6 +300,11 @@ class DataFrameBackend(Backend):
         metadata = metadata or {}
         positions = self._edge_positions(u, v)
         if positions:
+            if (
+                self._edge_df_source_column in metadata
+                or self._edge_df_target_column in metadata
+            ):
+                self._reset_adjacency()
             self._set_edge_attributes(positions, metadata)
         else:
             self._append_edge(u, v, metadata)
@@ -319,6 +350,7 @@ class DataFrameBackend(Backend):
             row[key] = pd.Series([value], index=row.index, dtype=dtype)
         position = len(frame)
         self._edge_df = pd.concat([frame, row], ignore_index=True, sort=False)
+        self._reset_adjacency()
         for key, value in metadata.items():
             self._record_null([position], key, value)
 
@@ -344,6 +376,22 @@ class DataFrameBackend(Backend):
             written = self._explicit_nulls.setdefault(key, {})
             written.update(dict.fromkeys(positions, value))
 
+    def _reset_adjacency(self):
+        self._endpoint_indexes = {}
+        self._view_count = None
+
+    def _edge_view_count(self):
+        """NetworkX collapses duplicate rows and undirected reverse pairs."""
+        if self._view_count is None:
+            nodes = self._node_ids()
+            u = nodes.get_indexer(self._edge_df[self._edge_df_source_column])
+            v = nodes.get_indexer(self._edge_df[self._edge_df_target_column])
+            if not self._directed:
+                u, v = np.minimum(u, v), np.maximum(u, v)
+            duplicates = pd.DataFrame({"u": u, "v": v}).duplicated()
+            self._view_count = len(duplicates) - int(duplicates.sum())
+        return self._view_count
+
     def _reset_edge_presence(self):
         """
         Treat every cell of the current edge table as supplied by the caller.
@@ -351,6 +399,7 @@ class DataFrameBackend(Backend):
         A table cannot say whether a null was written or left out, so its nulls
         are kept. Only nulls that Grand adds to fill a gap count as absent.
         """
+        self._reset_adjacency()
         self._imported_rows = len(self._edge_df)
         self._imported_columns = set(self._edge_df.columns)
         # Columns that may hold absent fields. Others need no scans on reads.
@@ -363,14 +412,23 @@ class DataFrameBackend(Backend):
         copied = object.__new__(type(self))
         copied.__dict__.update(self.__dict__)
         copied._edge_df = self._edge_df.copy()
+        copied._reset_adjacency()
         copied._sparse_columns = set(self._sparse_columns)
         copied._explicit_nulls = {
             key: dict(written) for key, written in self._explicit_nulls.items()
         }
         return copied
 
+    def __getstate__(self):
+        # Derived indexes can be larger than the endpoint columns themselves.
+        state = self.__dict__.copy()
+        state.pop("_endpoint_indexes", None)
+        state.pop("_view_count", None)
+        return state
+
     def __setstate__(self, state):
         self.__dict__.update(state)
+        self._reset_adjacency()
         if "_explicit_nulls" not in state:
             # Pickled by an older version, which did not record absent fields.
             self._reset_edge_presence()
@@ -510,11 +568,39 @@ class DataFrameBackend(Backend):
 
     def get_node_neighbors(self, u: Hashable, include_metadata: bool = False):
         """Return downstream neighbors, optionally mapped to edge metadata."""
-        return self._adjacent_nodes(u, include_metadata, incoming=False)
+        return self._neighbors(u, include_metadata, incoming=False)
 
     def get_node_predecessors(self, u: Hashable, include_metadata: bool = False):
         """Return upstream neighbors, optionally mapped to edge metadata."""
-        return self._adjacent_nodes(u, include_metadata, incoming=True)
+        return self._neighbors(u, include_metadata, incoming=True)
+
+    def _indexed_positions(self, column, u):
+        index = self._endpoint_indexes.get(column)
+        if index is None:
+            index = _EndpointIndex(self._edge_df[column])
+            self._endpoint_indexes[column] = index
+        return index.rows(u)
+
+    def _neighbors(self, u, include_metadata, *, incoming):
+        source, target = self._edge_df_source_column, self._edge_df_target_column
+        if incoming and self._directed:
+            source, target = target, source
+
+        # Keep a one-off lookup cheap. A second request for this direction
+        # builds the index. Undirected lookups share both endpoint indexes.
+        if source not in self._endpoint_indexes:
+            self._endpoint_indexes[source] = None
+            return self._adjacent_nodes(u, include_metadata, incoming=incoming)
+
+        positions = self._indexed_positions(source, u)
+        if not self._directed:
+            other = self._indexed_positions(target, u)
+            if not len(positions):
+                positions = other
+            elif len(other):
+                # Merge in row order, counting each self-loop once.
+                positions = np.union1d(positions, other)
+        return self._neighbors_at(u, include_metadata, source, target, positions)
 
     def _adjacent_nodes(self, u, include_metadata, *, incoming):
         source = self._edge_df_source_column
@@ -529,17 +615,30 @@ class DataFrameBackend(Backend):
             return iter(self._edge_df.loc[mask, target])
 
         positions = _true_positions(mask)
-        edges = self._edge_df.iloc[positions]
-        if self._directed:
-            neighbors = iter(edges[target])
-        else:
-            neighbors = (
-                b if a == u else a for a, b in zip(edges[source], edges[target])
-            )
+        return self._neighbors_at(u, include_metadata, source, target, positions)
 
-        if include_metadata:
+    def _neighbors_at(self, u, include_metadata, source, target, positions):
+        if not len(positions):
+            return {} if include_metadata else iter(())
+        targets = _take_values(self._edge_df[target], positions)
+        if self._directed:
+            neighbors = iter(targets)
+        else:
+            sources = _take_values(self._edge_df[source], positions)
+            neighbors = (b if a == u else a for a, b in zip(sources, targets))
+        if not include_metadata:
+            return neighbors
+
+        if self._sparse_columns or self._explicit_nulls:
+            edges = self._edge_df.iloc[positions]
             return dict(zip(neighbors, self._edge_records(edges, positions)))
-        return neighbors
+
+        # Avoid constructing a frame per node for dense imported tables.
+        keys = [k for k in self._edge_df if k not in (source, target)]
+        if not keys:
+            return {v: {} for v in neighbors}
+        columns = [_take_values(self._edge_df[k], positions) for k in keys]
+        return {v: dict(zip(keys, row)) for v, row in zip(neighbors, zip(*columns))}
 
     def degree_counts(self, nodes=None, direction=None, weight=None):
         # Edgelist rows include endpoint columns that are absent from adjacency.
