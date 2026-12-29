@@ -185,16 +185,9 @@ class NetworkXBackend(Backend):
     def get_node_predecessors(
         self, u: Hashable, include_metadata: bool = False
     ) -> Collection:
-        """
-        Get a generator of all downstream nodes from this node.
-
-        Arguments:
-            u (Hashable): The source node ID
-
-        Returns:
-            Generator
-
-        """
+        """Return incoming neighbors, or all neighbors for an undirected graph."""
+        if not self.is_directed():
+            return self.get_node_neighbors(u, include_metadata=include_metadata)
         if include_metadata:
             return self._nx_graph.pred[u]
         return self._nx_graph.predecessors(u)

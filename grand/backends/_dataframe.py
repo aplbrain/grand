@@ -494,6 +494,9 @@ class DataFrameBackend(Backend):
         Returns:
             dict: Metadata associated with this edge
 
+        Raises:
+            KeyError: If the edge does not exist.
+
         """
         sources = self._edge_df[self._edge_df_source_column]
         targets = self._edge_df[self._edge_df_target_column]
@@ -501,7 +504,7 @@ class DataFrameBackend(Backend):
         if not matches and not self._directed:
             matches = _true_positions((sources == v) & (targets == u))
         if not matches:
-            return None
+            raise KeyError((u, v))
         matches = matches[:1]
         return next(self._edge_records(self._edge_df.iloc[matches], matches))
 
