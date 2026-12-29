@@ -14,6 +14,7 @@ from ..profiling import _operation
 from ._degree import GrandDegreeView
 from ._edges import EdgeView, InEdgeView, OutEdgeView
 from ._id_warning import warn_on_integer_id
+from ._nodes import NodeView, node_items
 
 
 class _NeighborView(AtlasView):
@@ -135,6 +136,9 @@ class _GrandNodeAtlasView(AtlasView):
             )
         }
 
+    def items(self):
+        return node_items(self)
+
     def __str__(self):
         return "_GrandNodeAtlasView"
 
@@ -236,6 +240,10 @@ class NetworkXDialect(nx.Graph):
     def successors(self, u: Hashable) -> Generator:
         warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_neighbors(u)
+
+    @cached_property
+    def nodes(self):
+        return NodeView(self)
 
     @property
     def _node(self):
