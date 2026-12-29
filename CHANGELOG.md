@@ -1,19 +1,48 @@
 # CHANGELOG
 
-## Unreleased
+## **0.9.0** (December 28, 2026)
 
--   `DataFrameBackend.get_edge_by_id(u, v)` now raises `KeyError` for a missing
-    edge. Use `has_edge(u, v)` for a boolean check. NetworKit now returns
-    `False` from that check when either node is missing.
--   On undirected NetworkX graphs, predecessors now return the same neighbors
-    and edge attributes as a regular neighbor lookup.
--   Listing all edges through NetworkX on SQL now reads the graph in bulk.
-    The first result waits for the full read, which uses more memory. Pass
-    nodes to `G.nx.edges(nodes)` to read only their adjacency.
+### Upgrading
+
+-   Before writing to an existing graph, check the [SQL upgrade guide for
+    0.7 and 0.8](docs/SQL-upgrades.md) or the [DynamoDB index upgrade guide
+    for 0.7](docs/DynamoDB-upgrades.md).
 -   Directed DynamoDB edge lookups now check Grand's current and legacy
     keys. If your table contains custom edge IDs, [reconcile them before
     writing](docs/DynamoDB-upgrades.md#before-you-start). Adding the same
     edge under a generated key can create a duplicate.
+-   `G.nx.degree`, `in_degree` and `out_degree` are live views. Iteration
+    yields `(node, degree)` pairs. Use `dict(G.nx.degree())` for a snapshot.
+-   Passing an existing backend with the wrong direction to `DiGraph` or
+    specifying a conflicting `directed` value now raises `ValueError`.
+-   Gremlin teardown requires a `graph_id` set when you create the backend.
+    Reuse it to reopen the graph. Untagged data stays outside scoped graphs.
+-   `DataFrameBackend.get_edge_by_id(u, v)` now raises `KeyError` for a missing
+    edge. Use `has_edge(u, v)` for a boolean check. NetworKit now returns
+    `False` from that check when either node is missing.
+
+### Graph operations
+
+-   NetworkX node and edge removals and top-level attribute edits now
+    reach the backend. Degree views support weighted edges.
+-   On undirected NetworkX graphs, predecessors now return the same neighbors
+    and edge attributes as a regular neighbor lookup.
+-   Adding vertices without IDs through igraph or NetworKit now reserves
+    new IDs so existing nodes keep their attributes. Gremlin requires
+    explicit IDs.
+-   DataFrame graphs preserve large integer node IDs and keep edge endpoints
+    visible when adding nodes. DataFrame and igraph graphs preserve the
+    difference between a missing edge attribute and one set to `None`.
+-   DynamoDB and NetworKit update the same undirected edge in either order.
+    DynamoDB imports preserve existing node and edge attributes you omit.
+-   SQLite rolls back edgelist imports with the surrounding transaction.
+    Cached reads stay in sync with writes and SQL transaction boundaries.
+-   SQL and DynamoDB lookups handle integer IDs stored as text. The NetworkX
+    dialect warns once per graph because `1` and `"1"` can name the same
+    stored node.
+-   Listing all edges through NetworkX on SQL now reads the graph in bulk.
+    The first result waits for the full read, which uses more memory. Pass
+    nodes to `G.nx.edges(nodes)` to read only their adjacency.
 
 ## **0.8.0** (July 28, 2026)
 
