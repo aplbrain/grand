@@ -3,9 +3,10 @@ Grand graphs package.
 
 """
 
-from typing import Optional
+from typing import ContextManager, Optional
 from .backends import Backend, NetworkXBackend
 from .dialects import NetworkXDialect, IGraphDialect, NetworkitDialect
+from .profiling import Profile, _profile
 
 
 _DEFAULT_BACKEND = NetworkXBackend
@@ -65,6 +66,14 @@ class Graph:
         self.attach_dialect("nx", NetworkXDialect)
         self.attach_dialect("igraph", IGraphDialect)
         self.attach_dialect("networkit", NetworkitDialect)
+
+    def profile(self, *, max_shapes: int = 64) -> ContextManager[Profile]:
+        """Measure graph operations and backend work within a with block.
+
+        The scope follows this backend in the current context. Consume lazy
+        views inside it. Set max_shapes=0 to keep SQL totals only.
+        """
+        return _profile(self.backend, max_shapes=max_shapes)
 
     def attach_dialect(self, name: str, dialect: type):
         """

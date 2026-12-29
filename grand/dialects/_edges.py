@@ -3,6 +3,7 @@
 from networkx.classes import reportviews
 
 from .. import backends
+from ..profiling import _iteration, _operation
 from ._attributes import AttributeDict
 from ._id_warning import warn_on_integer_id
 
@@ -62,6 +63,7 @@ class _BulkEdges:
             return backend
         return None
 
+    @_operation("nx.edges.len", "_adjdict._parent.backend")
     def __len__(self):
         store = self._bulk_store()
         if type(store) is backends.DataFrameBackend:
@@ -70,6 +72,7 @@ class _BulkEdges:
             return self._adjdict._parent.backend.get_edge_count()
         return super().__len__()
 
+    @_iteration("nx.edges", "_adjdict._parent.backend")
     def __iter__(self):
         store = self._bulk_store()
         if store is None:

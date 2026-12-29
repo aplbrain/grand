@@ -1,10 +1,14 @@
 import cachetools.func
 from collections.abc import Iterator
 from copy import deepcopy
+from functools import wraps
+from time import perf_counter
 from typing import Callable, Hashable, Collection
 import abc
 
 import pandas as pd
+
+from ..profiling import _active, profiles_for
 
 
 class Backend(abc.ABC):
@@ -548,7 +552,19 @@ class InMemoryCachedBackend(CachedBackend):
                 self._method_lookup[name] = method
             elif name in writes and dirty_cache_on_write:
                 method = self._writer(method)
+            elif name in self._read_methods and name not in writes:
+                method = self._uncached(method)
             setattr(self, name, method)
+
+    def _uncached(self, method):
+        @wraps(method)
+        def read(*args, **kwargs):
+            if _active.get():
+                for profile in profiles_for(self):
+                    profile.cache.bypasses += 1
+            return method(*args, **kwargs)
+
+        return read
 
     def _writer(self, method):
         def write(*args, **kwargs):
@@ -572,11 +588,31 @@ class InMemoryCachedBackend(CachedBackend):
     def _cache_revision(self):
         return self._generation, getattr(self.backend, "_cache_revision", None)
 
+    def _profile_copy(self, value):
+        start = perf_counter()
+        try:
+            return deepcopy(value)
+        finally:
+            elapsed = (perf_counter() - start) * 1000
+            for profile in profiles_for(self):
+                profile.cache.copies += 1
+                profile.cache.copy_ms += elapsed
+
     def _wrapped(self, method: str) -> Callable:
         def snapshot(revision, /, *args, **kwargs):
+            # cachetools invokes snapshot only on a miss. A direct call
+            # with revision=None bypasses cachetools altogether.
+            if _active.get():
+                for profile in profiles_for(self):
+                    if revision is None:
+                        profile.cache.bypasses += 1
+                    else:
+                        profile._cache_miss()
             result = getattr(self.backend, method)(*args, **kwargs)
             if isinstance(result, Iterator):
                 result = tuple(result)
+            if _active.get():
+                return self._profile_copy(result)
             return deepcopy(result)
 
         cached = self._cache_factory()(snapshot)
@@ -605,6 +641,10 @@ class InMemoryCachedBackend(CachedBackend):
                     # SQL and DynamoDB distinguish Python-equal IDs such as
                     # 1 and 1.0, or even 0.0 and -0.0.
                     revision = (revision, str(value))
+            if _active.get():
+                for profile in profiles_for(self):
+                    profile._cache_lookup()
+                return self._profile_copy(cached(revision, *args, **kwargs))
             return deepcopy(cached(revision, *args, **kwargs))
 
         wrapped.cache_clear = cached.cache_clear
@@ -636,6 +676,9 @@ class InMemoryCachedBackend(CachedBackend):
 
         """
         # A read already in flight can finish after cache_clear().
+        if _active.get():
+            for profile in profiles_for(self):
+                profile.cache.invalidations += 1
         self._generation += 1
         for method in self._method_lookup.values():
             method.cache_clear()

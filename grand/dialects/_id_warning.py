@@ -12,6 +12,7 @@ _INTERNAL_MODULES = {
     "grand.dialects",
     "grand.dialects._degree",
     "grand.dialects._edges",
+    "grand.profiling",
     "grand.backends._node_id",
     "_collections_abc",
     "collections.abc",

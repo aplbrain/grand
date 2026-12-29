@@ -1,5 +1,7 @@
 """Write top-level changes to the record that supplied a metadata snapshot."""
 
+from ..profiling import _operation
+
 
 class AttributeDict(dict):
     __slots__ = ("_backend", "_ids")
@@ -9,6 +11,7 @@ class AttributeDict(dict):
         self._backend = backend
         self._ids = ids
 
+    @_operation("nx.attributes.update", "_backend")
     def update(self, *args, **kwargs):
         changes = dict(*args, **kwargs)
         if not changes:

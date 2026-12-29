@@ -5,6 +5,7 @@ import numpy as np
 import pandas as pd
 
 from .backend import Backend
+from ..profiling import _active, profiles_for
 
 
 def _is_null(value) -> bool:
@@ -249,6 +250,12 @@ class DataFrameBackend(Backend):
         return [(node_id, metadata.get(node_id, {})) for node_id in nodes]
 
     def _node_ids(self) -> pd.Index:
+        if _active.get():
+            for profile in profiles_for(self):
+                if self._node_index is None:
+                    profile.dataframe.index_builds += 1
+                else:
+                    profile.dataframe.index_reuses += 1
         if self._node_index is None:
             self._node_index = self._build_node_index()
         return self._node_index
@@ -311,8 +318,14 @@ class DataFrameBackend(Backend):
         self._node_index = None
         return (u, v)
 
+    def _record_filter(self):
+        for profile in profiles_for(self):
+            profile._filter(len(self._edge_df))
+
     def _edge_positions(self, u: Hashable, v: Hashable):
         """Return the rows holding this edge, in either order if undirected."""
+        if _active.get():
+            self._record_filter()
         sources = self._edge_df[self._edge_df_source_column]
         targets = self._edge_df[self._edge_df_target_column]
         mask = (sources == u) & (targets == v)
@@ -449,10 +462,18 @@ class DataFrameBackend(Backend):
         if include_metadata:
             edges = self._edge_df
             positions = range(len(edges))
-            for row in self._edge_records(edges, positions, include_endpoints=True):
-                yield row[source], row[target], row
+            records = self._edge_records(edges, positions, include_endpoints=True)
+            rows = ((r[source], r[target], r) for r in records)
         else:
-            yield from zip(self._edge_df[source], self._edge_df[target])
+            rows = zip(self._edge_df[source], self._edge_df[target])
+        if not _active.get():
+            yield from rows
+            return
+        # Count only the rows actually pulled, including partial scans.
+        for row in rows:
+            for profile in profiles_for(self):
+                profile._edge_row()
+            yield row
 
     def _edge_records(self, edges, positions, *, include_endpoints=False):
         # iterrows() can cast integer node IDs to floats when an edge has a
@@ -558,8 +579,12 @@ class DataFrameBackend(Backend):
         """
         sources = self._edge_df[self._edge_df_source_column]
         targets = self._edge_df[self._edge_df_target_column]
+        if _active.get():
+            self._record_filter()
         matches = _true_positions((sources == u) & (targets == v))
         if not matches and not self._directed:
+            if _active.get():
+                self._record_filter()
             matches = _true_positions((sources == v) & (targets == u))
         if not matches:
             raise KeyError((u, v))
@@ -603,6 +628,8 @@ class DataFrameBackend(Backend):
         return self._neighbors_at(u, include_metadata, source, target, positions)
 
     def _adjacent_nodes(self, u, include_metadata, *, incoming):
+        if _active.get():
+            self._record_filter()
         source = self._edge_df_source_column
         target = self._edge_df_target_column
         if incoming:
