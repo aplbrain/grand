@@ -10,6 +10,7 @@ _MESSAGE = (
 _INTERNAL_MODULES = {
     __name__,
     "grand.dialects",
+    "grand.dialects._nodes",
     "grand.dialects._degree",
     "grand.dialects._edges",
     "grand.backends._node_id",
