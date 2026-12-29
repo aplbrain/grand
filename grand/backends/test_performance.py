@@ -7,6 +7,7 @@ from grand import Graph
 
 from ._dataframe import DataFrameBackend
 from ._networkx import NetworkXBackend
+from .backend import InMemoryCachedBackend
 
 try:
     from ._sqlbackend import SQLBackend
@@ -76,6 +77,20 @@ def sql_star():
 
 def test_sql_networkx_edges_with_metadata(sql_star):
     edges = list(sql_star.edges(data=True))
+    assert len(edges) == 500
+    assert sum(data["weight"] for _, _, data in edges) == 500
+
+
+@pytest.fixture
+def warm_sql_edges(sql_star):
+    cache = InMemoryCachedBackend(sql_star.parent.backend, cache_type="LRUCache")
+    edges = Graph(cache).nx.edges(data=True)
+    list(edges)
+    return edges
+
+
+def test_cached_sql_networkx_edges_with_metadata(warm_sql_edges):
+    edges = list(warm_sql_edges)
     assert len(edges) == 500
     assert sum(data["weight"] for _, _, data in edges) == 500
 

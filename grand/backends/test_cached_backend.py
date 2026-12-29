@@ -1,3 +1,4 @@
+import json
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
@@ -105,6 +106,74 @@ def test_cached_mutable_values_are_isolated_from_callers():
     metadata["weight"]["value"] = 99
 
     assert cached.get_edge_by_id("A", "B") == {"weight": {"value": 1}}
+
+
+@pytest.mark.parametrize("attrs", [{"w": 1, "label": None}, {"tags": [{"n": 1}]}])
+def test_cached_sql_rows_keep_named_columns_and_isolate_attributes(attrs):
+    with SQLBackend(
+        directed=True,
+        primary_key="pk",
+        edge_table_source_column="src",
+        edge_table_target_column="dst",
+    ) as sql:
+        sql.add_node("a", attrs)
+        sql.add_edge("a", "b", attrs)
+        cached = InMemoryCachedBackend(sql)
+        # Mutate the first result and a cache hit, then read both again.
+        for _ in range(3):
+            nodes = cached.all_nodes_as_iterable(True)
+            node = next(row for row in nodes if row.pk == "a")
+            edges = cached.all_edges_as_iterable(True, order_by_id=True)
+            [edge] = edges
+            assert (edge.src, edge.dst) == ("a", "b")
+            for row in (node, edge):
+                data = row._mapping["_metadata"]
+                assert data == attrs
+                if "tags" in data:
+                    data["tags"][0]["n"] += 1
+                data.clear()
+            nodes.clear()
+            edges.clear()
+        assert cached.cache_info()["all_edges_as_iterable"].hits == 2
+        assert cached.cache_info()["all_nodes_as_iterable"].hits == 2
+
+
+def test_sql_id_only_results_have_independent_lists():
+    with SQLBackend(directed=True) as sql:
+        sql.add_edge("a", "b", {})
+        cached = InMemoryCachedBackend(sql)
+        cached.all_nodes_as_iterable().clear()
+        cached.all_edges_as_iterable().clear()
+        assert set(cached.all_nodes_as_iterable()) == {"a", "b"}
+        assert cached.all_edges_as_iterable() == [("a", "b")]
+
+
+def test_sql_subclass_can_return_custom_bulk_records():
+    class CustomSQL(SQLBackend):
+        def all_edges_as_iterable(self, include_metadata=False):
+            return iter([{"endpoints": ["a", "b"]}])
+
+    with CustomSQL() as sql:
+        cached = InMemoryCachedBackend(sql)
+        cached.all_edges_as_iterable()[0]["endpoints"].clear()
+        assert cached.all_edges_as_iterable()[0]["endpoints"] == ["a", "b"]
+
+
+def test_sql_custom_decoder_preserves_shared_references_within_a_read():
+    def decode(raw):
+        data = json.loads(raw)
+        if data and "tags" in data:
+            data["alias"] = data["tags"]
+        return data
+
+    with SQLBackend(sqlalchemy_kwargs={"json_deserializer": decode}) as sql:
+        sql.add_edge("a", "b", {"tags": ["red"]})
+        cached = InMemoryCachedBackend(sql)
+        for _ in range(2):
+            [(_, _, attrs)] = cached.all_edges_as_iterable(True)
+            assert attrs["alias"] is attrs["tags"]
+            assert attrs["tags"] == ["red"]
+            attrs["tags"].clear()
 
 
 @pytest.mark.parametrize("insert_first", [False, True])

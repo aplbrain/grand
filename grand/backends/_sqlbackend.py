@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from copy import deepcopy
 from functools import cached_property
 from threading import RLock
 from typing import Hashable, Generator
@@ -20,6 +21,35 @@ _DEFAULT_SQL_STR_LEN = 64
 _EDGE_ID_STR_LEN = 67
 _EDGE_LOOKUP_BATCH = 150  # Up to six parameters per undirected edge
 _DEGREE_BATCH = 450  # A weighted lookup can bind each ID once per endpoint.
+_JSON_SCALARS = (str, int, float, bool, type(None))
+
+
+def _copy_json(value):
+    # JSON is a tree with string keys. Only containers need fresh storage.
+    if type(value) is dict:
+        return {key: _copy_json(item) for key, item in value.items()}
+    if type(value) is list:
+        return [_copy_json(item) for item in value]
+    if type(value) in _JSON_SCALARS:
+        return value
+    return deepcopy(value)
+
+
+def _copy_sql_rows(rows):
+    # ID-only node reads are lists of scalars. Edge endpoints are immutable
+    # too, so an edge query without attributes can reuse the rows themselves.
+    if not rows or type(rows[0]) in (str, bytes, int, float):
+        return rows.copy()
+    result_tuple = getattr(sqlalchemy.engine.result, "result_tuple", None)
+    if result_tuple is None or type(rows[0]) is not sqlalchemy.engine.Row:
+        return deepcopy(rows)
+    fields = rows[0]._fields
+    if fields[-1] != "_metadata":
+        return rows.copy()
+
+    # Rebuild the shared column layout once, preserving named row access.
+    make_row = result_tuple(fields)
+    return [make_row((*row[:-1], _copy_json(row[-1]))) for row in rows]
 
 
 def _degree_batches(nodes):
@@ -115,6 +145,15 @@ class SQLBackend(Backend):
         self._edge_target_key = edge_table_target_column or "Target"
 
         sqlalchemy_kwargs = sqlalchemy_kwargs or {}
+        # Subclasses and custom decoders can return arbitrary Python objects.
+        if (
+            type(self) is SQLBackend
+            and sqlalchemy_kwargs.get("json_deserializer") is None
+        ):
+            self._cache_copiers = {
+                "all_nodes_as_iterable": _copy_sql_rows,
+                "all_edges_as_iterable": _copy_sql_rows,
+            }
         self._engine = sqlalchemy.create_engine(db_url, **sqlalchemy_kwargs)
         self._lock = RLock()
         self._closed = False
