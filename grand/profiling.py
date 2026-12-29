@@ -294,6 +294,21 @@ def _operation(name, backend="parent.backend"):
     return decorate
 
 
+def _iteration(name, backend):
+    """Instrument a view without changing which iterator the dialect selects."""
+    get_backend = attrgetter(backend)
+
+    def decorate(method):
+        @wraps(method)
+        def iterate(self):
+            label = name(self) if callable(name) else name
+            return _iterate(get_backend(self), label + ".iter", method(self))
+
+        return iterate
+
+    return decorate
+
+
 def _iterate(backend, name, iterator):
     """Measure only time spent advancing a lazy view, even on an early break."""
     if not _active.get():

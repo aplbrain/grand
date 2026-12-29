@@ -9,7 +9,7 @@ from networkx.classes.reportviews import (
 )
 
 from ._id_warning import warn_on_integer_id
-from ..profiling import _iterate, _operation
+from ..profiling import _iteration, _operation
 
 
 def _degree_name(view):
@@ -102,10 +102,8 @@ class GrandDegreeView:
         nodes = tuple(n for n, key in zip(requested, keys) if key in known)
         return type(self)(self._graph, self._direction, nodes, weight)
 
+    @_iteration(_degree_name, "_backend")
     def __iter__(self):
-        return _iterate(self._backend, _degree_name(self) + ".iter", self._degrees())
-
-    def _degrees(self):
         backend = self._backend
         if self._nodes is None:
             nodes = keys = tuple(backend.all_nodes_as_iterable())

@@ -3,7 +3,7 @@
 from networkx.classes import reportviews
 
 from .. import backends
-from ..profiling import _iterate, _operation
+from ..profiling import _iteration, _operation
 from ._attributes import AttributeDict
 from ._id_warning import warn_on_integer_id
 
@@ -54,10 +54,8 @@ class _BulkEdges:
             return self._adjdict._parent.backend.get_edge_count()
         return super().__len__()
 
+    @_iteration("nx.edges", "_adjdict._parent.backend")
     def __iter__(self):
-        return _iterate(self._adjdict._parent.backend, "nx.edges.iter", self._edges())
-
-    def _edges(self):
         if not self._use_bulk():
             return super().__iter__()
         return _sql_edges(
