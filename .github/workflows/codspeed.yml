@@ -31,25 +31,3 @@ jobs:
         with:
           # token: ${{ secrets.CODSPEED_TOKEN }}
           run: pytest . --codspeed
-
-  dynamodb:
-    runs-on: ubuntu-24.04
-    services:
-      dynamodb:
-        image: amazon/dynamodb-local:3.3.1
-        ports:
-          - 8000/tcp
-    steps:
-      - uses: actions/checkout@v6
-      - uses: actions/setup-python@v6
-        with:
-          python-version: "3.12"
-      - run: python -m pip install -e ".[dynamodb]" pytest "pytest-codspeed>=5"
-
-      # CPU simulation misses time spent waiting for DynamoDB.
-      - uses: CodSpeedHQ/action@v5
-        env:
-          DYNAMODB_LOCAL_PORT: ${{ job.services.dynamodb.ports['8000'] }}
-        with:
-          mode: walltime
-          run: python -m pytest benchmarks/dynamodb.py --codspeed
