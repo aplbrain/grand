@@ -15,7 +15,7 @@ class _SQLNodeItems(ItemsView):
         # A query that selects only IDs can use a different index and row
         # order than SELECT *. Preserve the order of iteration over G.
         order = iter(nodes)
-        attributes = dict(backend.all_nodes_as_iterable(include_metadata=True))
+        attributes = nodes.copy()
         for node in order:
             if not isinstance(node, str):
                 # Keep the existing lookup and warning behavior for legacy IDs.
