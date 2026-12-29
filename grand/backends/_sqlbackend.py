@@ -119,6 +119,7 @@ class SQLBackend(Backend):
         self._lock = RLock()
         self._closed = False
         self._transaction_depth = 0
+        self._profile_depth = 0
         self._cache_revision = 0
         self._metadata = sqlalchemy.MetaData()
 
@@ -167,6 +168,12 @@ class SQLBackend(Backend):
         except BaseException:
             self._engine.dispose()
             raise
+
+    def profile_hooks(self, profile):
+        """Attach cursor events only for the lifetime of a profile."""
+        from ._sql_profile import sql_profile
+
+        return sql_profile(self, profile)
 
     def _check_schema(self, inspector):
         """Check existing tables before creating anything. Never alter user data."""

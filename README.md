@@ -106,6 +106,22 @@ G.nx.add_edge("Jordan", "Grand", weight=1)
 print(G.nx.edges(data=True)) # contains attributes, even though graph is stored in networkit
 ```
 
+### Profiling
+
+Use `graph.profile()` to see which graph operations take time and how much
+work reaches the backend. Consume lazy views inside the block.
+
+```python
+with graph.profile() as profile:
+    degrees = dict(graph.nx.degree())
+
+print(profile.summary())
+print(profile.sql.statements, profile.cache.hits)
+```
+
+See [profiling examples](docs/Profiling.md) for SQL query budgets, cache
+copying costs and DataFrame scans.
+
 ### Directed graphs
 
 Use `grand.DiGraph`, or pass `directed=True` to `grand.Graph`, to create a directed graph. An existing backend keeps the direction it was created with, so create it with `directed=True` before passing it to `DiGraph`:

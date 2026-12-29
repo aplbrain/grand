@@ -3,6 +3,7 @@
 from networkx.classes import reportviews
 
 from .. import backends
+from ..profiling import _iterate, _operation
 from ._attributes import AttributeDict
 from ._id_warning import warn_on_integer_id
 
@@ -47,12 +48,16 @@ class _BulkEdges:
         # without SQL's order_by_id option. Keep their normal iteration path.
         return type(backend) is getattr(backends, "SQLBackend", None)
 
+    @_operation("nx.edges.len", "_adjdict._parent.backend")
     def __len__(self):
         if self._use_bulk():
             return self._adjdict._parent.backend.get_edge_count()
         return super().__len__()
 
     def __iter__(self):
+        return _iterate(self._adjdict._parent.backend, "nx.edges.iter", self._edges())
+
+    def _edges(self):
         if not self._use_bulk():
             return super().__iter__()
         return _sql_edges(

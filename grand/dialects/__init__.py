@@ -10,6 +10,7 @@ from networkx.classes.coreviews import AdjacencyView, AtlasView
 
 from ._attributes import AttributeDict
 from ..backends._node_id import TextKeyDict
+from ..profiling import _operation
 from ._degree import GrandDegreeView
 from ._edges import EdgeView, InEdgeView, OutEdgeView
 from ._id_warning import warn_on_integer_id
@@ -53,6 +54,7 @@ class _GrandAdjacencyView(AdjacencyView):
         self._parent = parent_nx_dialect.parent
         self._pred_or_succ = pred_or_succ
 
+    @_operation("nx.has_node", "_parent.backend")
     def __contains__(self, name):
         # NetworkX checks membership here when normalizing an edge nbunch.
         # An empty neighbor map does not distinguish a missing node from an isolate.
@@ -60,6 +62,7 @@ class _GrandAdjacencyView(AdjacencyView):
         warn_on_integer_id(self._parent, name)
         return self._parent.backend.has_node(name)
 
+    @_operation("nx.adjacency", "_parent.backend")
     def __getitem__(self, name):
         warn_on_integer_id(self._parent, name)
         if self._pred_or_succ == "pred":
@@ -82,9 +85,11 @@ class _GrandAdjacencyView(AdjacencyView):
             neighbors, self._parent.backend, name, self._pred_or_succ == "pred"
         )
 
+    @_operation("nx.number_of_nodes", "_parent.backend")
     def __len__(self):
         return self._parent.backend.get_node_count()
 
+    @_operation("nx.nodes", "_parent.backend")
     def __iter__(self):
         return iter(self._parent.backend.all_nodes_as_iterable(include_metadata=False))
 
@@ -102,6 +107,7 @@ class _GrandNodeAtlasView(AtlasView):
     def __init__(self, parent):
         self.parent = parent.parent
 
+    @_operation("nx.node")
     def __getitem__(self, key):
         warn_on_integer_id(self.parent, key)
         backend = self.parent.backend
@@ -112,12 +118,15 @@ class _GrandNodeAtlasView(AtlasView):
             return data
         return AttributeDict(data, backend, (key,))
 
+    @_operation("nx.number_of_nodes")
     def __len__(self):
         return self.parent.backend.get_node_count()
 
+    @_operation("nx.nodes")
     def __iter__(self):
         return iter(self.parent.backend.all_nodes_as_iterable(include_metadata=False))
 
+    @_operation("nx.nodes.copy")
     def copy(self):
         return {
             n: metadata
@@ -152,17 +161,21 @@ class NetworkXDialect(nx.Graph):
         """
         self.parent = parent
 
+    @_operation("nx.add_node")
     def add_node(self, name: Hashable, **kwargs):
         warn_on_integer_id(self.parent, name)
         return self.parent.backend.add_node(name, kwargs)
 
+    @_operation("nx.add_nodes_from")
     def add_nodes_from(self, nodes_for_adding, **attr):
         return self.parent.backend.add_nodes_from(nodes_for_adding, **attr)
 
+    @_operation("nx.add_edge")
     def add_edge(self, u: Hashable, v: Hashable, **kwargs):
         warn_on_integer_id(self.parent, u, v)
         return self.parent.backend.add_edge(u, v, kwargs)
 
+    @_operation("nx.add_edges_from")
     def add_edges_from(self, ebunch_to_add, **attr):
         return self.parent.backend.add_edges_from(ebunch_to_add, **attr)
 
@@ -174,11 +187,13 @@ class NetworkXDialect(nx.Graph):
             raise NotImplementedError(f"This backend does not support {name}")
         return method
 
+    @_operation("nx.remove_node")
     def remove_node(self, name: Hashable):
         remove = self._removal_method("remove_node")
         warn_on_integer_id(self.parent, name)
         return remove(name)
 
+    @_operation("nx.remove_nodes_from")
     def remove_nodes_from(self, nodes):
         backend = self.parent.backend
         if hasattr(backend, "remove_nodes_from") or not hasattr(backend, "remove_node"):
@@ -189,28 +204,35 @@ class NetworkXDialect(nx.Graph):
             except KeyError:
                 pass  # NetworkX ignores missing nodes here.
 
+    @_operation("nx.remove_edge")
     def remove_edge(self, u: Hashable, v: Hashable):
         remove = self._removal_method("remove_edge")
         warn_on_integer_id(self.parent, u, v)
         return remove(u, v)
 
+    @_operation("nx.remove_edges_from")
     def remove_edges_from(self, ebunch):
         return self._removal_method("remove_edges_from")(ebunch)
 
+    @_operation("nx.clear_edges")
     def clear_edges(self):
         return self._removal_method("clear_edges")()
 
+    @_operation("nx.clear")
     def clear(self):
         return self._removal_method("clear")()
 
+    @_operation("nx.neighbors")
     def neighbors(self, u: Hashable) -> Generator:
         warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_neighbors(u)
 
+    @_operation("nx.predecessors")
     def predecessors(self, u: Hashable) -> Generator:
         warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_predecessors(u)
 
+    @_operation("nx.successors")
     def successors(self, u: Hashable) -> Generator:
         warn_on_integer_id(self.parent, u)
         return self.parent.backend.get_node_neighbors(u)
@@ -290,12 +312,15 @@ class NetworkXDialect(nx.Graph):
     def in_edges(self):
         return InEdgeView(self) if self.is_directed() else self.edges
 
+    @_operation("nx.number_of_nodes")
     def __len__(self):
         return self.parent.backend.get_node_count()
 
+    @_operation("nx.number_of_nodes")
     def number_of_nodes(self):
         return self.parent.backend.get_node_count()
 
+    @_operation("nx.number_of_edges")
     def number_of_edges(self, u=None, v=None):
         if u is None and v is None:
             return self.parent.backend.get_edge_count()
@@ -324,25 +349,30 @@ class IGraphDialect(nx.Graph):
         """
         self.parent = parent
 
+    @_operation("igraph.add_vertices")
     def add_vertices(self, num_verts: int):
         self.parent.backend._add_anonymous_nodes(num_verts)
 
     @property
+    @_operation("igraph.vs")
     def vs(self):
         return [
             i for i in self.parent.backend.all_nodes_as_iterable(include_metadata=True)
         ]
 
     @property
+    @_operation("igraph.es")
     def es(self):
         return [
             i for i in self.parent.backend.all_edges_as_iterable(include_metadata=True)
         ]
 
+    @_operation("igraph.add_edges")
     def add_edges(self, edgelist: List[Tuple[Hashable, Hashable]]):
         for u, v in edgelist:
             self.parent.backend.add_edge(u, v, {})
 
+    @_operation("igraph.get_edgelist")
     def get_edgelist(self):
         return self.parent.backend.all_edges_as_iterable(include_metadata=False)
 
@@ -362,46 +392,59 @@ class NetworkitDialect:
     def __init__(self, parent: "Graph") -> None:
         self.parent = parent
 
+    @_operation("networkit.addNode")
     def addNode(self) -> int:
         return self.parent.backend._add_anonymous_nodes(1)
 
+    @_operation("networkit.addEdge")
     def addEdge(self, u: Hashable, v: Hashable) -> None:
         self.parent.backend.add_edge(u, v, {})
 
+    @_operation("networkit.nodes")
     def nodes(self):
         return [i for i in self.iterNodes()]
 
+    @_operation("networkit.iterNodes")
     def iterNodes(self):
         return self.parent.backend.all_nodes_as_iterable()
 
+    @_operation("networkit.edges")
     def edges(self):
         return [i for i in self.iterEdges()]
 
+    @_operation("networkit.iterEdges")
     def iterEdges(self):
         return self.parent.backend.all_edges_as_iterable()
 
+    @_operation("networkit.hasEdge")
     def hasEdge(self, u, v) -> bool:
         return self.parent.backend.has_edge(u, v)
 
+    @_operation("networkit.addNodes")
     def addNodes(self, numberOfNewNodes: int) -> int | None:
         """Return the last ID allocated, or None if no nodes were requested."""
         return self.parent.backend._add_anonymous_nodes(numberOfNewNodes)
 
+    @_operation("networkit.hasNode")
     def hasNode(self, u) -> bool:
         return self.parent.backend.has_node(u)
 
+    @_operation("networkit.degree")
     def degree(self, v):
         return self.parent.backend.degree(v)
 
+    @_operation("networkit.degreeIn")
     def degreeIn(self, v):
         return self.parent.backend.in_degree(v)
 
+    @_operation("networkit.degreeOut")
     def degreeOut(self, v):
         return self.parent.backend.out_degree(v)
 
     def isDirected(self) -> bool:
         return self.parent.backend.is_directed()
 
+    @_operation("networkit.density")
     def density(self):
         # TODO: implement backend#degree?
         E = self.parent.backend.get_edge_count()
@@ -414,9 +457,11 @@ class NetworkitDialect:
         else:
             return 2 * E / (V * (V - 1))
 
+    @_operation("networkit.numberOfNodes")
     def numberOfNodes(self) -> int:
         return self.parent.backend.get_node_count()
 
+    @_operation("networkit.numberOfEdges")
     def numberOfEdges(self) -> int:
         return self.parent.backend.get_edge_count()
 
@@ -424,6 +469,7 @@ class NetworkitDialect:
         raise NotImplementedError
         return self.parent.backend.remove_edge(u, v)
 
+    @_operation("networkit.removeNode")
     def removeNode(self, u: Hashable) -> None:
         if hasattr(self.parent.backend, "remove_node"):
             return self.parent.backend.remove_node(u)

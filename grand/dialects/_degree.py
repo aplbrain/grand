@@ -9,6 +9,15 @@ from networkx.classes.reportviews import (
 )
 
 from ._id_warning import warn_on_integer_id
+from ..profiling import _iterate, _operation
+
+
+def _degree_name(view):
+    if view._direction == "in":
+        return "nx.in_degree"
+    if view._direction == "out":
+        return "nx.out_degree"
+    return "nx.degree"
 
 
 class GrandDegreeView:
@@ -43,6 +52,7 @@ class GrandDegreeView:
     def __len__(self):
         return len(self._graph) if self._nodes is None else len(self._nodes)
 
+    @_operation(_degree_name, "_backend")
     def __getitem__(self, node):
         warn_on_integer_id(self._graph.parent, node)
         key = self._backend._node_key(node)
@@ -56,7 +66,10 @@ class GrandDegreeView:
             if weight == self._weight:
                 return self
             return type(self)(self._graph, self._direction, weight=weight)
+        return self._select(nbunch, weight)
 
+    @_operation(_degree_name, "_backend")
+    def _select(self, nbunch, weight):
         try:
             hash(nbunch)
             key = self._backend._node_key(nbunch)
@@ -90,6 +103,9 @@ class GrandDegreeView:
         return type(self)(self._graph, self._direction, nodes, weight)
 
     def __iter__(self):
+        return _iterate(self._backend, _degree_name(self) + ".iter", self._degrees())
+
+    def _degrees(self):
         backend = self._backend
         if self._nodes is None:
             nodes = keys = tuple(backend.all_nodes_as_iterable())
