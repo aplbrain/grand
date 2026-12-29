@@ -588,10 +588,10 @@ class InMemoryCachedBackend(CachedBackend):
     def _cache_revision(self):
         return self._generation, getattr(self.backend, "_cache_revision", None)
 
-    def _profile_copy(self, value):
+    def _profile_copy(self, copy_result, value):
         start = perf_counter()
         try:
-            return deepcopy(value)
+            return copy_result(value)
         finally:
             elapsed = (perf_counter() - start) * 1000
             for profile in profiles_for(self):
@@ -599,6 +599,9 @@ class InMemoryCachedBackend(CachedBackend):
                 profile.cache.copy_ms += elapsed
 
     def _wrapped(self, method: str) -> Callable:
+        copiers = getattr(self.backend, "_cache_copiers", {})
+        copy_result = copiers.get(method, deepcopy)
+
         def snapshot(revision, /, *args, **kwargs):
             # cachetools invokes snapshot only on a miss. A direct call
             # with revision=None bypasses cachetools altogether.
@@ -612,8 +615,8 @@ class InMemoryCachedBackend(CachedBackend):
             if isinstance(result, Iterator):
                 result = tuple(result)
             if _active.get():
-                return self._profile_copy(result)
-            return deepcopy(result)
+                return self._profile_copy(copy_result, result)
+            return copy_result(result)
 
         cached = self._cache_factory()(snapshot)
 
@@ -644,8 +647,9 @@ class InMemoryCachedBackend(CachedBackend):
             if _active.get():
                 for profile in profiles_for(self):
                     profile._cache_lookup()
-                return self._profile_copy(cached(revision, *args, **kwargs))
-            return deepcopy(cached(revision, *args, **kwargs))
+                result = cached(revision, *args, **kwargs)
+                return self._profile_copy(copy_result, result)
+            return copy_result(cached(revision, *args, **kwargs))
 
         wrapped.cache_clear = cached.cache_clear
         wrapped.cache_info = cached.cache_info

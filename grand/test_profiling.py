@@ -42,6 +42,27 @@ def test_common_operations_without_backend_hooks():
     assert "nx.add_edge" in profile.summary()
 
 
+def test_single_writes_follow_the_profile_at_call_time():
+    graph = Graph()
+    add_node = graph.nx.add_node
+    add_edge = graph.nx.add_edge
+    add_node("a", color="red")
+    with graph.profile() as profile:
+        add_node("b", color="blue")
+        add_edge("a", "b", weight=2)
+        with pytest.raises(TypeError):
+            add_node([])
+    add_edge("b", "c", weight=3)
+
+    assert profile.operations["nx.add_node"].calls == 2
+    assert profile.operations["nx.add_node"].failures == 1
+    assert profile.operations["nx.add_edge"].calls == 1
+    assert graph.nx.nodes["a"]["color"] == "red"
+    assert graph.nx.nodes["b"]["color"] == "blue"
+    assert graph.nx["a"]["b"]["weight"] == 2
+    assert graph.nx["b"]["c"]["weight"] == 3
+
+
 def test_optional_hooks_and_copied_context_cleanup():
     events = []
 

@@ -10,7 +10,7 @@ from networkx.classes.coreviews import AdjacencyView, AtlasView
 
 from ._attributes import AttributeDict
 from ..backends._node_id import TextKeyDict
-from ..profiling import _operation
+from ..profiling import _active, _operation
 from ._degree import GrandDegreeView
 from ._edges import EdgeView, InEdgeView, OutEdgeView
 from ._id_warning import warn_on_integer_id
@@ -165,19 +165,33 @@ class NetworkXDialect(nx.Graph):
         """
         self.parent = parent
 
-    @_operation("nx.add_node")
     def add_node(self, name: Hashable, **kwargs):
+        # Don't repack every single write through a *args, **kwargs decorator.
+        # Keep ID warnings inside the measurement if they raise an exception.
+        backend = self.parent.backend
+        if _active.get() or getattr(backend, "_stores_ids_as_text", False):
+            return self._add_node(name, kwargs)
+        return backend.add_node(name, kwargs)
+
+    @_operation("nx.add_node")
+    def _add_node(self, name, metadata):
         warn_on_integer_id(self.parent, name)
-        return self.parent.backend.add_node(name, kwargs)
+        return self.parent.backend.add_node(name, metadata)
 
     @_operation("nx.add_nodes_from")
     def add_nodes_from(self, nodes_for_adding, **attr):
         return self.parent.backend.add_nodes_from(nodes_for_adding, **attr)
 
-    @_operation("nx.add_edge")
     def add_edge(self, u: Hashable, v: Hashable, **kwargs):
+        backend = self.parent.backend
+        if _active.get() or getattr(backend, "_stores_ids_as_text", False):
+            return self._add_edge(u, v, kwargs)
+        return backend.add_edge(u, v, kwargs)
+
+    @_operation("nx.add_edge")
+    def _add_edge(self, u, v, metadata):
         warn_on_integer_id(self.parent, u, v)
-        return self.parent.backend.add_edge(u, v, kwargs)
+        return self.parent.backend.add_edge(u, v, metadata)
 
     @_operation("nx.add_edges_from")
     def add_edges_from(self, ebunch_to_add, **attr):
